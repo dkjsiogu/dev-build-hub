@@ -1,0 +1,187 @@
+# dev-build-hub · 可复用云端 C/C++ 构建/测试工作流（CMake + Ninja + sccache 直连 R2）
+# =====================================================================================
+# 同时覆盖桌面 C++（OpenCV/Eigen/CTest）与嵌入式交叉编译（如 STM32 arm-none-eabi），
+# 多个 C/C++ 仓库通过 sccache 原生 S3 协议共享同一个 Cloudflare R2 桶（前缀 sccache/cpp/）。
+name: dev-build-hub · reusable cpp
+
+on:
+  workflow_call:
+    inputs:
+      hub-repository:
+        type: string
+        default: dkjsiogu/dev-build-hub
+      hub-ref:
+        type: string
+        default: v1
+      project-path:
+        type: string
+        default: '.'
+      build-dir:
+        type: string
+        default: 'build'
+      build-type:
+        type: string
+        default: 'Release'
+      cmake-generator:
+        type: string
+        default: 'Ninja'
+      cmake-args:
+        description: 传给 cmake 配置阶段的额外参数（如 -DCMAKE_TOOLCHAIN_FILE=...）
+        type: string
+        default: ''
+      build-targets:
+        description: 可选构建目标列表（空格分隔，留空编默认全目标）
+        type: string
+        default: ''
+      run-ctest:
+        type: boolean
+        default: true
+      ctest-args:
+        type: string
+        default: '--output-on-failure'
+      custom-commands:
+        description: 可选多行自定义构建命令（非空时替代默认 cmake/ctest 流程，仍自动注入 sccache+R2 环境）
+        type: string
+        default: ''
+      apt-packages:
+        description: 可选额外 apt 系统依赖（如 gcc-arm-none-eabi libnewlib-arm-none-eabi 或 libopencv-dev）
+        type: string
+        default: ''
+      sccache-prefix:
+        type: string
+        default: 'sccache/cpp/'
+      runner:
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        type: number
+        default: 60
+      upload-artifacts:
+        type: boolean
+        default: false
+      artifact-path:
+        description: 相对项目根的产物路径（支持多行 glob，如 build/*.elf、build/*.bin）
+        type: string
+        default: ''
+      artifact-name:
+        type: string
+        default: cpp-artifacts
+      artifact-retention-days:
+        type: number
+        default: 14
+
+    secrets:
+      HUB_S3_ENDPOINT:
+        required: false
+      HUB_S3_BUCKET:
+        required: false
+      HUB_S3_KEY_ID:
+        required: false
+      HUB_S3_SECRET:
+        required: false
+      MC_HUB_S3_ENDPOINT:
+        required: false
+      MC_HUB_S3_BUCKET:
+        required: false
+      MC_HUB_S3_KEY_ID:
+        required: false
+      MC_HUB_S3_SECRET:
+        required: false
+      HUB_TOKEN:
+        required: false
+      MC_HUB_TOKEN:
+        required: false
+
+    outputs:
+      result:
+        value: ${{ jobs.cpp.outputs.result }}
+      wall-seconds:
+        value: ${{ jobs.cpp.outputs.wall-seconds }}
+      cache-hit-rate:
+        value: ${{ jobs.cpp.outputs.cache-hit-rate }}
+
+permissions:
+  contents: read
+
+jobs:
+  cpp:
+    name: cpp
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      result: ${{ steps.run.outputs.result }}
+      wall-seconds: ${{ steps.run.outputs.wall-seconds }}
+      cache-hit-rate: ${{ steps.run.outputs.cache-hit-rate }}
+    steps:
+      - name: 检出项目
+        uses: actions/checkout@v7
+        with:
+          path: project
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: 检出 dev-build-hub
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.hub-repository }}
+          ref: ${{ inputs.hub-ref }}
+          path: .dev-build-hub
+          token: ${{ secrets.HUB_TOKEN || secrets.MC_HUB_TOKEN || github.token }}
+
+      - name: 安装基础构建工具与可选依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config ${{ inputs.apt-packages }}
+
+      - name: 安装 sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: 执行 C/C++ 构建与测试（sccache 直连 R2）
+        id: run
+        env:
+          HUB_S3_ENDPOINT: ${{ secrets.HUB_S3_ENDPOINT || secrets.MC_HUB_S3_ENDPOINT }}
+          HUB_S3_BUCKET: ${{ secrets.HUB_S3_BUCKET || secrets.MC_HUB_S3_BUCKET }}
+          HUB_S3_KEY_ID: ${{ secrets.HUB_S3_KEY_ID || secrets.MC_HUB_S3_KEY_ID }}
+          HUB_S3_SECRET: ${{ secrets.HUB_S3_SECRET || secrets.MC_HUB_S3_SECRET }}
+          PROJECT_DIR: project/${{ inputs.project-path }}
+          BUILD_DIR: ${{ inputs.build-dir }}
+          BUILD_TYPE: ${{ inputs.build-type }}
+          CMAKE_GENERATOR: ${{ inputs.cmake-generator }}
+          CMAKE_ARGS: ${{ inputs.cmake-args }}
+          BUILD_TARGETS: ${{ inputs.build-targets }}
+          RUN_CTEST: ${{ inputs.run-ctest }}
+          CTEST_ARGS: ${{ inputs.ctest-args }}
+          CUSTOM_COMMANDS: ${{ inputs.custom-commands }}
+          SCCACHE_PREFIX: ${{ inputs.sccache-prefix }}
+        run: bash .dev-build-hub/tools/ci/run-cpp.sh
+
+      - name: 汇总并上传产物（可选）
+        if: inputs.upload-artifacts && inputs.artifact-path != '' && steps.run.outputs.result == 'SUCCESSFUL'
+        run: |
+          mkdir -p hub-cpp-bundle
+          pdir="project/${{ inputs.project-path }}"
+          while IFS= read -r pat || [[ -n "$pat" ]]; do
+            pat="$(printf '%s' "$pat" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [[ -z "$pat" ]] && continue
+            ( cd "$pdir" && shopt -s globstar nullglob && for f in $pat; do cp -a --parents "$f" "$OLDPWD/hub-cpp-bundle/"; done )
+          done <<< "${{ inputs.artifact-path }}"
+
+      - name: 上传 C/C++ 产物
+        if: inputs.upload-artifacts && inputs.artifact-path != '' && steps.run.outputs.result == 'SUCCESSFUL'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: hub-cpp-bundle
+          retention-days: ${{ inputs.artifact-retention-days }}
+          if-no-files-found: warn
+
+      - name: 上传构建日志与缓存统计
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name }}-log
+          path: |
+            hub-cpp.log
+            hub-cpp-stats.json
+          retention-days: ${{ inputs.artifact-retention-days }}
+          if-no-files-found: ignore

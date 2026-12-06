@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   headless:
-    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-headless.yml@v1
+    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-headless.yml@v1
     with:
       scenarios: ${{ inputs.scenarios }}
       scenario-prop-prefix: 'arsenalgraft'

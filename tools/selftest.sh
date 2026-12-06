@@ -227,6 +227,96 @@ else
   ok "run-headless.sh：空断言无豁免正确拦截"
 fi
 
+# ---------------------------------------------------------------- ⑦ Rust sccache 闭环
+sec "⑦ Rust 云端入口与 sccache 命中闭环（run-rust.sh）"
+if command -v cargo >/dev/null 2>&1 && command -v sccache >/dev/null 2>&1; then
+  RUST_PROJ="$TMP/rust-fixture"
+  mkdir -p "$RUST_PROJ/src"
+  cat >"$RUST_PROJ/Cargo.toml" <<'EOF'
+[package]
+name = "hub_selftest_rust"
+version = "0.1.0"
+edition = "2021"
+EOF
+  cat >"$RUST_PROJ/src/lib.rs" <<'EOF'
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn works() { assert_eq!(add(2, 3), 5); }
+}
+EOF
+  RUST_SC="$TMP/sccache-rust"
+  RUST_PATH="$PATH"
+  # 本机若装了容器 shim 版 cargo（如 ~/.local/bin/cargo），测试隔离夹具时直调原生 rustup cargo，
+  # 避免容器把 SCCACHE_DIR/CARGO_TARGET_DIR 重定向到宿主机共享目录。
+  [[ -x "$HOME/.cargo/bin/cargo" ]] && RUST_PATH="$HOME/.cargo/bin:$PATH"
+  mkdir -p "$TMP/rust-r1" "$TMP/rust-r2"
+  ( cd "$TMP/rust-r1" && PATH="$RUST_PATH" SCCACHE_SERVER_PORT=4229 \
+    PROJECT_DIR="$RUST_PROJ" HUB_SCCACHE_LOCAL_DIR="$RUST_SC" \
+    CARGO_COMMANDS="cargo test" LOG="$TMP/rust-r1.log" STATS_OUT="$TMP/rust-r1-stats.json" \
+    bash "$ROOT/tools/ci/run-rust.sh" ) >"$TMP/rust-r1.out" 2>&1 \
+    && ok "Rust 第一次构建与单测通过" || bad "Rust 第一次构建失败（见 $TMP/rust-r1.log）"
+  rm -rf "$RUST_PROJ/target"
+  ( cd "$TMP/rust-r2" && PATH="$RUST_PATH" SCCACHE_SERVER_PORT=4229 \
+    PROJECT_DIR="$RUST_PROJ" HUB_SCCACHE_LOCAL_DIR="$RUST_SC" \
+    CARGO_COMMANDS="cargo test" LOG="$TMP/rust-r2.log" STATS_OUT="$TMP/rust-r2-stats.json" \
+    GITHUB_STEP_SUMMARY="$TMP/rust-summary.md" \
+    bash "$ROOT/tools/ci/run-rust.sh" ) >"$TMP/rust-r2.out" 2>&1 \
+    && ok "Rust 清空 target 后二次构建通过" || bad "Rust 二次构建失败（见 $TMP/rust-r2.log）"
+  json "$TMP/rust-r2-stats.json" "r.result==='SUCCESSFUL' && r.cacheHits>=1" \
+    && ok "Rust sccache 跨干净 target 真实命中（hits=$(node -e 'console.log(require(process.argv[1]).cacheHits)' "$TMP/rust-r2-stats.json")）" \
+    || bad "Rust sccache 未命中（$(cat "$TMP/rust-r2-stats.json" 2>/dev/null)）"
+  assert_log "Rust Step Summary 表格生成" "$TMP/rust-summary.md" 'dev-build-hub · Rust 构建报告'
+  assert "onboard.sh --dry-run 自动识别 Rust 项目" bash -c "bash '$ROOT/tools/onboard.sh' --dir '$RUST_PROJ' --no-secrets --dry-run | grep -q 'hub-rust.yml'"
+else
+  echo "  · 跳过 Rust 闭环（本机未装 cargo 或 sccache）"
+fi
+
+# ---------------------------------------------------------------- ⑧ C/C++ CMake + Ninja + CTest + sccache 闭环
+sec "⑧ C/C++ 云端入口与 sccache 命中闭环（run-cpp.sh）"
+if command -v cmake >/dev/null 2>&1 && command -v ninja >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1 && command -v sccache >/dev/null 2>&1; then
+  CPP_PROJ="$TMP/cpp-fixture"
+  mkdir -p "$CPP_PROJ"
+  cat >"$CPP_PROJ/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.16)
+project(hub_selftest_cpp LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+enable_testing()
+add_library(mathlib STATIC math.cpp)
+add_executable(test_math test_math.cpp)
+target_link_libraries(test_math PRIVATE mathlib)
+add_test(NAME math_ok COMMAND test_math)
+EOF
+  cat >"$CPP_PROJ/math.cpp" <<'EOF'
+int mul(int a, int b) { return a * b; }
+EOF
+  cat >"$CPP_PROJ/test_math.cpp" <<'EOF'
+int mul(int a, int b);
+int main() { return mul(6, 7) == 42 ? 0 : 1; }
+EOF
+  CPP_SC="$TMP/sccache-cpp"
+  mkdir -p "$TMP/cpp-r1" "$TMP/cpp-r2"
+  ( cd "$TMP/cpp-r1" && SCCACHE_SERVER_PORT=4229 PROJECT_DIR="$CPP_PROJ" HUB_SCCACHE_LOCAL_DIR="$CPP_SC" \
+    LOG="$TMP/cpp-r1.log" STATS_OUT="$TMP/cpp-r1-stats.json" \
+    bash "$ROOT/tools/ci/run-cpp.sh" ) >"$TMP/cpp-r1.out" 2>&1 \
+    && ok "C++ 第一次 CMake + Ninja + CTest 通过" || bad "C++ 第一次构建失败（见 $TMP/cpp-r1.log）"
+  rm -rf "$CPP_PROJ/build"
+  ( cd "$TMP/cpp-r2" && SCCACHE_SERVER_PORT=4229 PROJECT_DIR="$CPP_PROJ" HUB_SCCACHE_LOCAL_DIR="$CPP_SC" \
+    LOG="$TMP/cpp-r2.log" STATS_OUT="$TMP/cpp-r2-stats.json" \
+    GITHUB_STEP_SUMMARY="$TMP/cpp-summary.md" \
+    bash "$ROOT/tools/ci/run-cpp.sh" ) >"$TMP/cpp-r2.out" 2>&1 \
+    && ok "C++ 清空 build 后二次构建与 CTest 通过" || bad "C++ 二次构建失败（见 $TMP/cpp-r2.log）"
+  json "$TMP/cpp-r2-stats.json" "r.result==='SUCCESSFUL' && r.cacheHits>=2" \
+    && ok "C++ sccache 跨干净 build 真实命中（hits=$(node -e 'console.log(require(process.argv[1]).cacheHits)' "$TMP/cpp-r2-stats.json")）" \
+    || bad "C++ sccache 未命中（$(cat "$TMP/cpp-r2-stats.json" 2>/dev/null)）"
+  assert_log "C++ Step Summary 表格生成" "$TMP/cpp-summary.md" 'dev-build-hub · C/C\+\+ 构建报告'
+  assert "onboard.sh --dry-run 自动识别 C++ 项目" bash -c "bash '$ROOT/tools/onboard.sh' --dir '$CPP_PROJ' --no-secrets --dry-run | grep -q 'hub-cpp.yml'"
+else
+  echo "  · 跳过 C++ 闭环（本机未装 cmake / ninja / g++ / sccache）"
+fi
+
 # ---------------------------------------------------------------- 汇总
 printf '\n\033[1m自检结果：%d 通过 / %d 失败\033[0m\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]] || exit 1

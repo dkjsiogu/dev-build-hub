@@ -1,33 +1,34 @@
 #!/usr/bin/env bash
-# onboard.sh —— 把一个 mod 仓库接到「黑盒子」上（一条命令）
+# onboard.sh —— 一条命令把 MC Mod / Rust / C++ 项目接到 dev-build-hub 云端算力枢纽
 # =====================================================================================
-# 它做的四件事：
-#   ① 识别项目工具链（MC / loader / Gradle / JDK）→ 算出**预热包指纹**
-#   ② 生成两个 workflow 文件（构建 + 定时预热），项目配置一行都不用改
-#   ③ 把需要的 secret 写进目标仓库（值从本机凭证文件读，不回显）
-#   ④ 打印"下一步该跑什么"，以及**你这个项目能不能直接吃现成的预热包**
+# 自动识别三种项目类型（不改项目自身源码与构建配置）：
+#   · MC Java Mod（含 gradlew） → hub-build.yml + hub-warm.yml（可选 --with-headless 加 hub-headless.yml）
+#   · Rust（含 Cargo.toml）     → hub-rust.yml（sccache 直连 R2 + 云端 fat-LTO release，自动识别 eframe GUI 依赖）
+#   · C/C++（含 CMakeLists.txt）→ hub-cpp.yml（CMake + Ninja + CTest + sccache 直连 R2，自动识别 STM32/ARM）
 #
 # 用法：
-#   tools/onboard.sh --dir /path/to/mod-repo          # 推荐：本地已克隆，能顺便算指纹
-#   tools/onboard.sh --repo owner/name                # 只给远端名（会在临时目录浅克隆）
-#   tools/onboard.sh                                  # 当前目录就是 mod 仓库
+#   tools/onboard.sh --dir /path/to/any-repo [--dry-run] [--no-secrets] [--commit]
+#   tools/onboard.sh --dir /path/to/mod-repo --with-headless [属性前缀]
+#   tools/onboard.sh --repo owner/name
 #
 # 常用选项：
-#   --tasks <Gradle 任务>    默认 assemble（想跑测试就写 build）
-#   --java <大版本>          默认 21
-#   --scope <标签>           默认自动生成 mc<MC>-<loader><版本>
-#   --project-path <子路径>  多模块仓库里指定子项目，默认 .
+#   --kind mc|rust|cpp       显式指定项目类型（默认自动识别）
+#   --tasks <Gradle 任务>    MC 默认 assemble（想跑测试写 build）
+#   --java <大版本>          MC 默认自动探测或 21
+#   --scope <标签>           MC 默认自动生成 mc<MC>-<loader><版本>
+#   --project-path <子路径>  子项目相对路径，默认 .
 #   --secrets-from <文件>    默认 <hub>/.env.local
 #   --no-secrets             只生成 workflow，不碰 secret
-#   --with-headless [前缀]   顺带生成云端无头实机验收 .github/workflows/hub-headless.yml（默认前缀按项目 mod_id）
+#   --with-headless [前缀]   MC 顺带生成云端无头实机验收 .github/workflows/hub-headless.yml
 #   --commit                 顺手提交并推送（默认只写文件，留给你 review）
 #   --dry-run                只打印计划，什么都不改
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HUB_ROOT="$(cd "$HERE/.." && pwd)"
+HUB_REPO="dkjsiogu/dev-build-hub"
 
-TARGET_DIR=""; TARGET_REPO=""; TASKS="assemble"; JAVA_VER="21"; SCOPE=""; PROJECT_PATH="."
+TARGET_DIR=""; TARGET_REPO=""; KIND=""; TASKS="assemble"; JAVA_VER="21"; SCOPE=""; PROJECT_PATH="."
 SECRETS_FROM="$HUB_ROOT/.env.local"; DO_SECRETS=1; DO_COMMIT=0; DRY=0
 WITH_HEADLESS=0; HEADLESS_PREFIX=""
 BRANCH=""
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dir) TARGET_DIR="${2:-}"; shift 2 ;;
     --repo) TARGET_REPO="${2:-}"; shift 2 ;;
+    --kind) KIND="${2:-}"; shift 2 ;;
     --tasks) TASKS="${2:-}"; shift 2 ;;
     --java) JAVA_VER="${2:-}"; shift 2 ;;
     --scope) SCOPE="${2:-}"; shift 2 ;;
@@ -68,89 +70,96 @@ if [[ -n "$TARGET_REPO" && -z "$TARGET_DIR" ]]; then
   TARGET_DIR="$TMPC/repo"
 fi
 TARGET_DIR="${TARGET_DIR:-$PWD}"
-[[ -f "$TARGET_DIR/gradlew" ]] || die "$TARGET_DIR 里没有 gradlew —— 这不像一个 Gradle 项目"
-[[ -f "$TARGET_DIR/build.gradle" || -f "$TARGET_DIR/build.gradle.kts" ]] || die "$TARGET_DIR 里没有 build.gradle(.kts)"
+SCAN_DIR="$TARGET_DIR/$PROJECT_PATH"
+[[ -d "$SCAN_DIR" ]] || die "目录不存在：$SCAN_DIR"
 
-REPO_SLUG="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null | sed 's|.*github.com[:/]||; s|\.git$||')"
-PROJECT_NAME="$(basename "$TARGET_DIR")"
-
-# ---------------------------------------------------------------- ① 识别工具链
-mc="$(grep -hE '^(minecraft_version|mc_version)=' "$TARGET_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
-gw="$(grep -h 'distributionUrl' "$TARGET_DIR/gradle/wrapper/gradle-wrapper.properties" 2>/dev/null | sed -E 's/.*gradle-([0-9.]+)-.*/\1/')"
-if grep -q 'net.neoforged' "$TARGET_DIR/build.gradle" 2>/dev/null; then
-  loader="neoforge"; lver="$(grep -hE '^(neo_version|neoforge_version)=' "$TARGET_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
-elif grep -q 'fabric-loom' "$TARGET_DIR/build.gradle" 2>/dev/null; then
-  loader="fabric"; lver="$(grep -hE '^(loader_version|fabric_loader_version)=' "$TARGET_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
-elif grep -qE 'net\.minecraftforge|forgegradle' "$TARGET_DIR/build.gradle" 2>/dev/null; then
-  loader="forge"; lver="$(grep -hE '^(forge_version|minecraftforge_version)=' "$TARGET_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
-else
-  loader="unknown"; lver=""
-fi
-toolchain_java="$(grep -hE 'languageVersion *= *JavaLanguageVersion\.of\(([0-9]+)\)' "$TARGET_DIR/build.gradle" 2>/dev/null | head -1 | grep -oE '[0-9]+' | head -1)"
-JAVA_VER="${toolchain_java:-$JAVA_VER}"
-SCOPE="${SCOPE:-mc${mc:-x}-${loader}${lver}}"
-
-# 预热包指纹里含有 **JDK 大版本**，而 CI 用的 JDK 由 workflow 的 java-version 决定（setup-java 设 JAVA_HOME）。
-# 所以本地算指纹必须挑一个同大版本的 JDK，否则会算出与 CI 不同的值 —— 表现为"明明有现成包却报 404"。
-find_jdk() {  # $1 = 大版本
-  local want="$1" d ver
-  for d in /usr/lib/jvm/* "$HOME"/.gradle/jdks/* "$HOME"/java/*; do
-    [[ -x "$d/bin/java" ]] || continue
-    ver="$("$d/bin/java" -version 2>&1 | head -1 | sed -E 's/.*version "([0-9]+).*/\1/')"
-    [[ "$ver" == "$want" ]] && { echo "$d"; return 0; }
-  done
-  return 1
-}
-FP_JDK="$(find_jdk "$JAVA_VER" || true)"
-if [[ -n "$FP_JDK" ]]; then
-  FP="$(JAVA_HOME="$FP_JDK" bash "$HUB_ROOT/tools/warmpack.sh" fingerprint "$TARGET_DIR" 2>/dev/null || echo '?')"
-else
-  warn "本机没有 JDK $JAVA_VER ⇒ 指纹可能算不准（CI 上会按 java-version: $JAVA_VER 计算）"
-  FP="$(bash "$HUB_ROOT/tools/warmpack.sh" fingerprint "$TARGET_DIR" 2>/dev/null || echo '?')"
-fi
-
-echo
-say "目标项目：$PROJECT_NAME${REPO_SLUG:+ （$REPO_SLUG）}"
-printf '  %-14s %s\n' "MC" "${mc:-未识别}" "loader" "$loader ${lver}" "Gradle" "${gw:-?}" "JDK" "$JAVA_VER"
-printf '  %-14s %s\n' "预热包指纹" "$FP"
-printf '  %-14s %s\n' "cache-scope" "$SCOPE"
-
-# 这个项目能不能直接吃 R2 里现成的预热包？
-if [[ -f "$SECRETS_FROM" ]]; then
-  # shellcheck disable=SC1090
-  set -a; . "$SECRETS_FROM"; set +a
-  if [[ -n "${R2_ENDPOINT:-}" && -n "${R2_BUCKET:-}" ]]; then
-    EMPTY=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-    pack="pack/warmpack-${FP}.tar.zst"
-    # 必须用 HEAD：GET 会把这 540MB 的包整个下载下来（"探测存在性"变成"下载整包"）
-    code="$(curl -s -I -o /dev/null -w '%{http_code}' --aws-sigv4 'aws:amz:auto:s3' \
-      --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" -H "x-amz-content-sha256: $EMPTY" \
-      "$R2_ENDPOINT/$R2_BUCKET/$pack" 2>/dev/null || echo 000)"
-    if [[ "$code" == "200" ]]; then
-      ok "R2 里**已有**这个指纹的预热包 ⇒ 接入后第一次构建就是温启动（省掉几分钟反混淆）"
-    elif [[ "$code" == "404" ]]; then
-      warn "R2 里还没有这个指纹的包 ⇒ 先跑一次预热工作流（约 5~8 分钟，之后所有同工具链项目共享）"
-    else
-      warn "无法确认预热包状态（HTTP $code；凭证或网络问题？）"
-    fi
+if [[ -z "$KIND" ]]; then
+  if [[ -f "$SCAN_DIR/gradlew" && ( -f "$SCAN_DIR/build.gradle" || -f "$SCAN_DIR/build.gradle.kts" ) ]]; then
+    KIND="mc"
+  elif [[ -f "$SCAN_DIR/Cargo.toml" ]]; then
+    KIND="rust"
+  elif [[ -f "$SCAN_DIR/CMakeLists.txt" ]]; then
+    KIND="cpp"
+  else
+    die "$SCAN_DIR 下未检测到 gradlew / Cargo.toml / CMakeLists.txt（可用 --kind mc|rust|cpp 显式指定）"
   fi
 fi
 
-# ---------------------------------------------------------------- ② 生成 workflow
-say "生成 workflow（项目本身零改动）"
-GEN_BUILD="$TARGET_DIR/.github/workflows/hub-build.yml"
-GEN_WARM="$TARGET_DIR/.github/workflows/hub-warm.yml"
-GEN_HEADLESS="$TARGET_DIR/.github/workflows/hub-headless.yml"
-mkdir -p "$(dirname "$GEN_BUILD")" 2>/dev/null || true
+REPO_SLUG="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null | sed 's|.*github.com[:/]||; s|\.git$||')"
+PROJECT_NAME="$(basename "$TARGET_DIR")"
+WF_DIR="$TARGET_DIR/.github/workflows"
+mkdir -p "$WF_DIR" 2>/dev/null || true
+GENERATED=()
 
-if [[ $WITH_HEADLESS -eq 1 && -z "$HEADLESS_PREFIX" ]]; then
-  HEADLESS_PREFIX="$(grep -hE '^[[:space:]]*mod_id[[:space:]]*=' "$TARGET_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')"
-fi
+write_wf() {
+  local rel="$1" content="$2"
+  local full="$TARGET_DIR/$rel"
+  GENERATED+=("$rel")
+  if [[ $DRY -eq 1 ]]; then
+    echo "  [dry-run] 将写入 $full"
+    printf '%s\n' "$content" | head -n 22 | sed 's/^/    /'
+  else
+    printf '%s\n' "$content" >"$full"
+    ok "已写入 $rel"
+  fi
+}
 
-read -r -d '' BUILD_YML <<YAML || true
-# 由 mc-build-service 的 tools/onboard.sh 生成（$(date -I)）
-# 项目本身不需要任何改动：能力全部从工作流侧注入（-I init 脚本 / 命令行开关 / 环境变量）。
-name: build (mc-build-hub)
+echo
+say "目标项目：$PROJECT_NAME${REPO_SLUG:+ （$REPO_SLUG）}  |  识别类型：${KIND^^}"
+
+# ---------------------------------------------------------------- ① 按项目类型生成 workflow
+case "$KIND" in
+  mc)
+    mc="$(grep -hE '^(minecraft_version|mc_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
+    gw="$(grep -h 'distributionUrl' "$SCAN_DIR/gradle/wrapper/gradle-wrapper.properties" 2>/dev/null | sed -E 's/.*gradle-([0-9.]+)-.*/\1/')"
+    if grep -q 'net.neoforged' "$SCAN_DIR/build.gradle" 2>/dev/null; then
+      loader="neoforge"; lver="$(grep -hE '^(neo_version|neoforge_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
+    elif grep -q 'fabric-loom' "$SCAN_DIR/build.gradle" 2>/dev/null; then
+      loader="fabric"; lver="$(grep -hE '^(loader_version|fabric_loader_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
+    elif grep -qE 'net\.minecraftforge|forgegradle' "$SCAN_DIR/build.gradle" 2>/dev/null; then
+      loader="forge"; lver="$(grep -hE '^(forge_version|minecraftforge_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
+    else
+      loader="unknown"; lver=""
+    fi
+    toolchain_java="$(grep -hE 'languageVersion *= *JavaLanguageVersion\.of\(([0-9]+)\)' "$SCAN_DIR/build.gradle" 2>/dev/null | head -1 | grep -oE '[0-9]+' | head -1)"
+    JAVA_VER="${toolchain_java:-$JAVA_VER}"
+    SCOPE="${SCOPE:-mc${mc:-x}-${loader}${lver}}"
+
+    find_jdk() {
+      local want="$1" d ver
+      for d in /usr/lib/jvm/* "$HOME"/.gradle/jdks/* "$HOME"/java/*; do
+        [[ -x "$d/bin/javac" ]] || continue
+        ver="$("$d/bin/java" -version 2>&1 | head -1 | sed -E 's/.*version "([0-9]+).*/\1/')"
+        [[ "$ver" == "$want" ]] && { echo "$d"; return 0; }
+      done
+      return 1
+    }
+    FP_JDK="$(find_jdk "$JAVA_VER" || true)"
+    if [[ -n "$FP_JDK" ]]; then
+      FP="$(JAVA_HOME="$FP_JDK" bash "$HUB_ROOT/tools/warmpack.sh" fingerprint "$SCAN_DIR" 2>/dev/null || echo '?')"
+    else
+      FP="$(bash "$HUB_ROOT/tools/warmpack.sh" fingerprint "$SCAN_DIR" 2>/dev/null || echo '?')"
+    fi
+    printf '  %-14s %s\n' "MC" "${mc:-未识别}" "loader" "$loader ${lver}" "Gradle" "${gw:-?}" "JDK" "$JAVA_VER"
+    printf '  %-14s %s\n' "预热包指纹" "$FP" "cache-scope" "$SCOPE"
+
+    if [[ -f "$SECRETS_FROM" ]]; then
+      # shellcheck disable=SC1090
+      set -a; . "$SECRETS_FROM"; set +a
+      if [[ -n "${R2_ENDPOINT:-}" && -n "${R2_BUCKET:-}" ]]; then
+        EMPTY=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        code="$(curl -s -I -o /dev/null -w '%{http_code}' --aws-sigv4 'aws:amz:auto:s3' \
+          --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" -H "x-amz-content-sha256: $EMPTY" \
+          "$R2_ENDPOINT/$R2_BUCKET/pack/warmpack-${FP}.tar.zst" 2>/dev/null || echo 000)"
+        [[ "$code" == "200" ]] && ok "R2 已有指纹 ${FP} 预热包 ⇒ 接入即温启动" \
+          || warn "R2 未命中指纹 ${FP}（HTTP $code）⇒ 先跑一次预热工作流"
+      fi
+    fi
+
+    say "生成 MC Mod workflow（项目零改动）"
+    read -r -d '' BUILD_YML <<YAML || true
+# 由 dev-build-hub 的 tools/onboard.sh 生成（$(date -I)）
+name: build (dev-build-hub)
 
 on:
   push:
@@ -163,7 +172,7 @@ concurrency:
 
 jobs:
   build:
-    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-build.yml@v1
+    uses: ${HUB_REPO}/.github/workflows/reusable-build.yml@v1
     with:
       gradle-tasks: '$TASKS'
       java-version: '$JAVA_VER'
@@ -172,15 +181,13 @@ jobs:
       artifact-name: '$PROJECT_NAME'
     secrets: inherit
 YAML
-
-read -r -d '' WARM_YML <<YAML || true
-# 由 mc-build-service 的 tools/onboard.sh 生成（$(date -I)）
-# 每天凌晨把"贵且与代码无关"的部分先算好塞进 R2：之后白天改代码只剩增量编译。
-name: warm-cache (mc-build-hub)
+    read -r -d '' WARM_YML <<YAML || true
+# 由 dev-build-hub 的 tools/onboard.sh 生成（$(date -I)）
+name: warm-cache (dev-build-hub)
 
 on:
   schedule:
-    - cron: '0 18 * * *'      # UTC 18:00 = 北京 02:00
+    - cron: '0 18 * * 0'      # 每周日 UTC 18:00 = 北京周一 02:00
   workflow_dispatch:
 
 concurrency:
@@ -189,7 +196,7 @@ concurrency:
 
 jobs:
   warm:
-    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-warm-cache.yml@v1
+    uses: ${HUB_REPO}/.github/workflows/reusable-warm-cache.yml@v1
     with:
       warm-tasks: 'classes'
       java-version: '$JAVA_VER'
@@ -198,11 +205,16 @@ jobs:
       save-warmpack: true
     secrets: inherit
 YAML
+    write_wf ".github/workflows/hub-build.yml" "$BUILD_YML"
+    write_wf ".github/workflows/hub-warm.yml" "$WARM_YML"
 
-read -r -d '' HEADLESS_YML <<YAML || true
-# 由 mc-build-service 的 tools/onboard.sh 生成（$(date -I)）
-# 把最吃内存的无头实机验收（Xvfb + Mesa 软件 GL）卸载到云端 Runner，复用 R2 预热包 + 原版资产包。
-name: headless-verify (mc-build-hub)
+    if [[ $WITH_HEADLESS -eq 1 ]]; then
+      if [[ -z "$HEADLESS_PREFIX" ]]; then
+        HEADLESS_PREFIX="$(grep -hE '^[[:space:]]*mod_id[[:space:]]*=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')"
+      fi
+      read -r -d '' HEADLESS_YML <<YAML || true
+# 由 dev-build-hub 的 tools/onboard.sh 生成（$(date -I)）
+name: headless-verify (dev-build-hub)
 
 on:
   workflow_dispatch:
@@ -226,7 +238,7 @@ concurrency:
 
 jobs:
   headless:
-    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-headless.yml@v1
+    uses: ${HUB_REPO}/.github/workflows/reusable-headless.yml@v1
     with:
       scenarios: \${{ inputs.scenarios }}
       scenario-prop-prefix: '${HEADLESS_PREFIX}'
@@ -236,79 +248,141 @@ jobs:
       artifact-name: \${{ inputs.artifact_name || '${PROJECT_NAME}-headless' }}
     secrets: inherit
 YAML
+      write_wf ".github/workflows/hub-headless.yml" "$HEADLESS_YML"
+    fi
+    ;;
 
-if [[ $DRY -eq 1 ]]; then
-  echo "  [dry-run] 将写入 $GEN_BUILD"; echo "$BUILD_YML" | sed 's/^/    /'
-  echo "  [dry-run] 将写入 $GEN_WARM"
-  [[ $WITH_HEADLESS -eq 1 ]] && echo "  [dry-run] 将写入 $GEN_HEADLESS"
-else
-  printf '%s\n' "$BUILD_YML" >"$GEN_BUILD"
-  printf '%s\n' "$WARM_YML" >"$GEN_WARM"
-  ok "已写入 .github/workflows/hub-build.yml"
-  ok "已写入 .github/workflows/hub-warm.yml"
-  if [[ $WITH_HEADLESS -eq 1 ]]; then
-    printf '%s\n' "$HEADLESS_YML" >"$GEN_HEADLESS"
-    ok "已写入 .github/workflows/hub-headless.yml"
-  fi
-fi
+  rust)
+    rust_ver="$(grep -hE '^[[:space:]]*rust-version[[:space:]]*=' "$SCAN_DIR/Cargo.toml" 2>/dev/null | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+    apt_deps=""
+    if grep -qE '\b(eframe|egui|winit|rfd)\b' "$SCAN_DIR/Cargo.toml" 2>/dev/null; then
+      apt_deps="pkg-config libxkbcommon-dev libgl1-mesa-dev libxcb-shape0-dev libxcb-xfixes0-dev"
+    fi
+    printf '  %-14s %s\n' "MSRV" "${rust_ver:-stable}" "GUI 系统依赖" "${apt_deps:-无}"
+    say "生成 Rust 云端构建/测试/fat-LTO 发布 workflow（sccache 直连 R2）"
+    read -r -d '' RUST_YML <<YAML || true
+# 由 dev-build-hub 的 tools/onboard.sh 生成（$(date -I)）
+name: rust (dev-build-hub)
 
-# ---------------------------------------------------------------- ③ 配 secret
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 是否执行满血 fat-LTO release 构建并上传产物
+        type: boolean
+        default: false
+
+concurrency:
+  group: hub-rust-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    uses: ${HUB_REPO}/.github/workflows/reusable-rust.yml@v1
+    with:
+      project-path: '$PROJECT_PATH'
+      toolchain: 'stable'
+      apt-packages: '$apt_deps'
+      cargo-commands: |
+        cargo test --workspace
+        \${{ inputs.release && 'cargo build --workspace --release' || 'cargo clippy --workspace --all-targets' }}
+      release-optimize: true
+      upload-artifacts: \${{ inputs.release || false }}
+      artifact-path: 'target/release/*'
+      artifact-name: '${PROJECT_NAME}-release'
+    secrets: inherit
+YAML
+    write_wf ".github/workflows/hub-rust.yml" "$RUST_YML"
+    ;;
+
+  cpp)
+    apt_deps=""
+    extra_cmake=""
+    run_ctest="true"
+    if grep -qiE 'stm32|cortex-m|arm-none-eabi' "$SCAN_DIR/CMakeLists.txt" 2>/dev/null; then
+      apt_deps="gcc-arm-none-eabi libnewlib-arm-none-eabi"
+      run_ctest="false"
+    fi
+    printf '  %-14s %s\n' "探测依赖" "${apt_deps:-桌面宿主 GCC/Clang}" "默认 CTest" "$run_ctest"
+    say "生成 C/C++ 云端 CMake + Ninja + sccache(R2) workflow"
+    read -r -d '' CPP_YML <<YAML || true
+# 由 dev-build-hub 的 tools/onboard.sh 生成（$(date -I)）
+name: cpp (dev-build-hub)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: hub-cpp-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp:
+    uses: ${HUB_REPO}/.github/workflows/reusable-cpp.yml@v1
+    with:
+      project-path: '$PROJECT_PATH'
+      build-type: 'Release'
+      apt-packages: '$apt_deps'
+      cmake-args: '$extra_cmake'
+      run-ctest: $run_ctest
+      artifact-name: '${PROJECT_NAME}-cpp'
+    secrets: inherit
+YAML
+    write_wf ".github/workflows/hub-cpp.yml" "$CPP_YML"
+    ;;
+
+  *)
+    die "不支持的 --kind：$KIND（支持 mc | rust | cpp）"
+    ;;
+esac
+
+# ---------------------------------------------------------------- ② 配 secret
 if [[ $DO_SECRETS -eq 1 ]]; then
   if [[ -z "$REPO_SLUG" ]]; then
-    warn "该项目没有 GitHub 远端 ⇒ 跳过 secret（先 push 到 GitHub 再重跑本脚本）"
+    warn "该项目没有 GitHub 远端 ⇒ 跳过 secret"
   elif [[ ! -f "$SECRETS_FROM" ]]; then
     warn "找不到凭证文件 $SECRETS_FROM ⇒ 跳过 secret（可用 --secrets-from 指定）"
   else
-    say "写入 secrets → $REPO_SLUG"
+    say "写入 R2 secrets → $REPO_SLUG"
     # shellcheck disable=SC1090
     set -a; . "$SECRETS_FROM"; set +a
-    set_secret() {  # set_secret <名字> <值>
+    set_secret() {
       local name="$1" val="${2:-}"
-      if [[ -z "$val" ]]; then warn "跳过 $name（本机凭证文件里没有）"; return 0; fi
-      if [[ $DRY -eq 1 ]]; then echo "  [dry-run] gh secret set $name --repo $REPO_SLUG（值 ${#val} 字节，不回显）"; return 0; fi
+      [[ -n "$val" ]] || { warn "跳过 $name（本机凭证文件里没有）"; return 0; }
+      if [[ $DRY -eq 1 ]]; then echo "  [dry-run] gh secret set $name --repo $REPO_SLUG（值 ${#val} 字节）"; return 0; fi
       printf '%s' "$val" | gh secret set "$name" --repo "$REPO_SLUG" >/dev/null 2>&1 \
         && ok "$name" || warn "$name 写入失败（权限？）"
     }
-    set_secret MC_HUB_S3_ENDPOINT     "${R2_ENDPOINT:-}"
-    set_secret MC_HUB_S3_BUCKET       "${R2_BUCKET:-}"
-    set_secret MC_HUB_S3_KEY_ID       "${R2_ACCESS_KEY_ID:-}"
-    set_secret MC_HUB_S3_SECRET       "${R2_SECRET_ACCESS_KEY:-}"
-    set_secret MC_HUB_CACHE_USER      "${CACHE_TOKEN%%:*}"
-    set_secret MC_HUB_CACHE_PASS      "${CACHE_TOKEN#*:}"
-    set_secret MC_HUB_CC_KEY          "${MC_HUB_CC_KEY:-}"
+    set_secret HUB_S3_ENDPOINT "${R2_ENDPOINT:-}"
+    set_secret HUB_S3_BUCKET   "${R2_BUCKET:-}"
+    set_secret HUB_S3_KEY_ID   "${R2_ACCESS_KEY_ID:-}"
+    set_secret HUB_S3_SECRET   "${R2_SECRET_ACCESS_KEY:-}"
+    if [[ "$KIND" == "mc" ]]; then
+      set_secret MC_HUB_CACHE_USER "${CACHE_TOKEN%%:*}"
+      set_secret MC_HUB_CACHE_PASS "${CACHE_TOKEN#*:}"
+      set_secret MC_HUB_CC_KEY     "${MC_HUB_CC_KEY:-}"
+    fi
   fi
 else
   warn "--no-secrets：未写入任何 secret"
 fi
 
-# ---------------------------------------------------------------- ④ 提交（可选）
+# ---------------------------------------------------------------- ③ 提交（可选）
 if [[ $DO_COMMIT -eq 1 ]]; then
   say "提交并推送"
-  commit_files=".github/workflows/hub-build.yml .github/workflows/hub-warm.yml"
-  [[ $WITH_HEADLESS -eq 1 ]] && commit_files="$commit_files .github/workflows/hub-headless.yml"
-  run "git -C '$TARGET_DIR' add $commit_files"
-  run "git -C '$TARGET_DIR' -c user.name=dkjsiogu -c user.email=dkjsiogu@users.noreply.github.com commit -q -m 'ci: 接入 mc-build-hub（build + 定时预热）'"
+  run "git -C '$TARGET_DIR' add ${GENERATED[*]}"
+  run "git -C '$TARGET_DIR' -c user.name=dkjsiogu -c user.email=dkjsiogu@users.noreply.github.com commit -q -m 'ci: 接入 dev-build-hub（$KIND）'"
   if [[ -n "$BRANCH" ]]; then run "git -C '$TARGET_DIR' push -u origin HEAD:$BRANCH"; else run "git -C '$TARGET_DIR' push"; fi
   ok "已推送"
 else
-  extra_hint=""
-  [[ $WITH_HEADLESS -eq 1 ]] && extra_hint=" .github/workflows/hub-headless.yml"
-  say "文件已就位但**未提交**（自己 review 后）：
-  git -C '$TARGET_DIR' add .github/workflows/hub-build.yml .github/workflows/hub-warm.yml${extra_hint}
-  git -C '$TARGET_DIR' commit -m 'ci: 接入 mc-build-hub'
+  say "文件已就位但**未提交**（review 后提交）：
+  git -C '$TARGET_DIR' add ${GENERATED[*]}
+  git -C '$TARGET_DIR' commit -m 'ci: 接入 dev-build-hub（$KIND）'
   git -C '$TARGET_DIR' push"
 fi
-
-# ---------------------------------------------------------------- 下一步
-cat <<EOF
-
-下一步（顺序别反，反了会以为"没效果"）：
-  1) 先跑一次预热： gh workflow run 'warm-cache (mc-build-hub)' --repo $REPO_SLUG
-     —— 第一次要把 NeoForm 反混淆算完（5~8 分钟），并打出 warmpack-${FP}.tar.zst
-  2) 再跑构建：     gh workflow run 'build (mc-build-hub)' --repo $REPO_SLUG
-     —— 看 Job Summary：应出现"远程缓存命中"与"执行段骤降"
-  3) 之后正常 push 即可
-
-同工具链的项目会共用同一个预热包（指纹 ${FP}）——
-第 2、3 个项目接入时，第一次构建就是温启动，不用再等反混淆。
-EOF

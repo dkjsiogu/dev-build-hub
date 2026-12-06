@@ -3,6 +3,10 @@
 .cache-node/
 /hub-build.log
 /hub-stats.json
+/hub-rust.log
+/hub-rust-stats.json
+/hub-cpp.log
+/hub-cpp-stats.json
 hub-cache-node.*
 hub-headless-*.log
 

@@ -10,7 +10,7 @@
 #     workflow_dispatch:
 #   jobs:
 #     warm:
-#       uses: dkjsiogu/mc-build-service/.github/workflows/reusable-warm-cache.yml@v1
+#       uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-warm-cache.yml@v1
 #       secrets: inherit
 #
 # 注意：预热**不产出发布产物**，它跑的是依赖解析 + 编译这类"喂缓存"的任务。
@@ -21,7 +21,7 @@ on:
     inputs:
       hub-repository:
         type: string
-        default: dkjsiogu/mc-build-service
+        default: dkjsiogu/dev-build-hub
       hub-ref:
         type: string
         default: v1
@@ -70,6 +70,14 @@ on:
           caches/neoformruntime/assets
           caches/forge_gradle/assets
     secrets:
+      HUB_S3_ENDPOINT:
+        required: false
+      HUB_S3_BUCKET:
+        required: false
+      HUB_S3_KEY_ID:
+        required: false
+      HUB_S3_SECRET:
+        required: false
       MC_HUB_S3_ENDPOINT:
         description: R2/S3 端点（无 Worker 时，作业内起代理直连用）
         required: false
@@ -155,10 +163,10 @@ jobs:
 
       - name: 启动 R2 直连代理（无现成地址 + 配了 MC_HUB_S3_* 时生效）
         env:
-          MC_HUB_S3_ENDPOINT: ${{ secrets.MC_HUB_S3_ENDPOINT }}
-          MC_HUB_S3_BUCKET: ${{ secrets.MC_HUB_S3_BUCKET }}
-          MC_HUB_S3_KEY_ID: ${{ secrets.MC_HUB_S3_KEY_ID }}
-          MC_HUB_S3_SECRET: ${{ secrets.MC_HUB_S3_SECRET }}
+          MC_HUB_S3_ENDPOINT: ${{ secrets.HUB_S3_ENDPOINT || secrets.MC_HUB_S3_ENDPOINT }}
+          MC_HUB_S3_BUCKET: ${{ secrets.HUB_S3_BUCKET || secrets.MC_HUB_S3_BUCKET }}
+          MC_HUB_S3_KEY_ID: ${{ secrets.HUB_S3_KEY_ID || secrets.MC_HUB_S3_KEY_ID }}
+          MC_HUB_S3_SECRET: ${{ secrets.HUB_S3_SECRET || secrets.MC_HUB_S3_SECRET }}
           MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
           MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
         run: bash .mc-build-hub/tools/ci/cache-node.sh start

@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   warm:
-    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-warm-cache.yml@v1
+    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-warm-cache.yml@v1
     with:
       # classes 已经覆盖 NeoForm 全链路 + 编译，是"喂缓存"最划算的任务集合
       warm-tasks: 'classes'

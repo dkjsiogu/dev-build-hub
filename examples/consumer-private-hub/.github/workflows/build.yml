@@ -36,7 +36,7 @@ jobs:
       - name: 检出黑盒子（私有仓库 ⇒ 必须用 PAT）
         uses: actions/checkout@v7
         with:
-          repository: dkjsiogu/mc-build-service
+          repository: dkjsiogu/dev-build-hub
           ref: v1
           path: .mc-build-hub
           token: ${{ secrets.MC_HUB_TOKEN }}

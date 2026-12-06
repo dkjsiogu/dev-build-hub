@@ -4,7 +4,7 @@
 #
 #   jobs:
 #     build:
-#       uses: dkjsiogu/mc-build-service/.github/workflows/reusable-build.yml@v1
+#       uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-build.yml@v1
 #       with:
 #         gradle-tasks: 'build'
 #         cache-scope: 'mc1.21.1-neoforge21.1.233'
@@ -24,7 +24,7 @@ on:
       hub-repository:
         description: 黑盒子仓库（默认本仓库）
         type: string
-        default: dkjsiogu/mc-build-service
+        default: dkjsiogu/dev-build-hub
       hub-ref:
         description: 黑盒子版本（建议钉 tag，别用浮动的 main）
         type: string
@@ -114,6 +114,14 @@ on:
         default: 14
 
     secrets:
+      HUB_S3_ENDPOINT:
+        required: false
+      HUB_S3_BUCKET:
+        required: false
+      HUB_S3_KEY_ID:
+        required: false
+      HUB_S3_SECRET:
+        required: false
       MC_HUB_S3_ENDPOINT:
         description: R2/S3 端点（无 Worker 时，作业内起代理直连用）
         required: false
@@ -213,10 +221,10 @@ jobs:
 
       - name: 启动 R2 直连代理（无现成地址 + 配了 MC_HUB_S3_* 时生效）
         env:
-          MC_HUB_S3_ENDPOINT: ${{ secrets.MC_HUB_S3_ENDPOINT }}
-          MC_HUB_S3_BUCKET: ${{ secrets.MC_HUB_S3_BUCKET }}
-          MC_HUB_S3_KEY_ID: ${{ secrets.MC_HUB_S3_KEY_ID }}
-          MC_HUB_S3_SECRET: ${{ secrets.MC_HUB_S3_SECRET }}
+          MC_HUB_S3_ENDPOINT: ${{ secrets.HUB_S3_ENDPOINT || secrets.MC_HUB_S3_ENDPOINT }}
+          MC_HUB_S3_BUCKET: ${{ secrets.HUB_S3_BUCKET || secrets.MC_HUB_S3_BUCKET }}
+          MC_HUB_S3_KEY_ID: ${{ secrets.HUB_S3_KEY_ID || secrets.MC_HUB_S3_KEY_ID }}
+          MC_HUB_S3_SECRET: ${{ secrets.HUB_S3_SECRET || secrets.MC_HUB_S3_SECRET }}
           MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
           MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
         run: bash .mc-build-hub/tools/ci/cache-node.sh start

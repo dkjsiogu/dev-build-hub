@@ -1,0 +1,36 @@
+# 消费者模板 ④：Rust 云端测试与满血 fat-LTO 发布（放进你的 Rust 仓库 .github/workflows/hub-rust.yml）
+# =====================================================================================
+# 共用同一个 Cloudflare R2 桶（sccache/rust/），多 Rust 仓库自动共享所有公共 crate 编译产物，
+# 最吃内存的 fat-LTO release 链接完全卸载到云端 Runner，不占本机 16G 内存。
+name: rust (dev-build-hub)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 是否执行满血 fat-LTO release 构建并上传产物
+        type: boolean
+        default: false
+
+concurrency:
+  group: hub-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-rust.yml@v1
+    with:
+      toolchain: 'stable'
+      # eframe/egui 等桌面 GUI 项目按需填入 apt-packages，如：
+      # apt-packages: 'pkg-config libxkbcommon-dev libgl1-mesa-dev libwayland-dev'
+      cargo-commands: |
+        cargo test --workspace
+        ${{ inputs.release && 'cargo build --workspace --release' || 'cargo clippy --workspace --all-targets' }}
+      release-optimize: true
+      upload-artifacts: ${{ inputs.release || false }}
+      artifact-path: 'target/release/*'
+      artifact-name: rust-release
+    secrets: inherit

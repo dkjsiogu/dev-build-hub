@@ -1,0 +1,28 @@
+# 消费者模板 ⑤：C/C++ 云端构建与测试（放进你的 C/C++ 仓库 .github/workflows/hub-cpp.yml）
+# =====================================================================================
+# CMake + Ninja + CTest + sccache 直连同一个 R2 桶（sccache/cpp/），
+# 支持桌面 C++ 与 STM32 等嵌入式交叉编译（只需在 apt-packages 与 cmake-args 指定工具链）。
+name: cpp (dev-build-hub)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: hub-cpp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp:
+    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-cpp.yml@v1
+    with:
+      build-type: 'Release'
+      # 嵌入式 STM32 示例：
+      # apt-packages: 'gcc-arm-none-eabi libnewlib-arm-none-eabi'
+      # cmake-args: '-DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake'
+      run-ctest: true
+      upload-artifacts: false
+      artifact-name: cpp-build
+    secrets: inherit

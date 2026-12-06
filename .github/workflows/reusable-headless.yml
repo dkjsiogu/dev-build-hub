@@ -15,7 +15,7 @@ on:
       hub-repository:
         description: 黑盒子仓库（默认本仓库）
         type: string
-        default: dkjsiogu/mc-build-service
+        default: dkjsiogu/dev-build-hub
       hub-ref:
         description: 黑盒子版本（建议钉 tag，如 v1）
         type: string
@@ -134,6 +134,14 @@ on:
         default: 'run/validation'
 
     secrets:
+      HUB_S3_ENDPOINT:
+        required: false
+      HUB_S3_BUCKET:
+        required: false
+      HUB_S3_KEY_ID:
+        required: false
+      HUB_S3_SECRET:
+        required: false
       MC_HUB_S3_ENDPOINT:
         required: false
       MC_HUB_S3_BUCKET:
@@ -231,10 +239,10 @@ jobs:
 
       - name: 启动 R2 直连代理
         env:
-          MC_HUB_S3_ENDPOINT: ${{ secrets.MC_HUB_S3_ENDPOINT }}
-          MC_HUB_S3_BUCKET: ${{ secrets.MC_HUB_S3_BUCKET }}
-          MC_HUB_S3_KEY_ID: ${{ secrets.MC_HUB_S3_KEY_ID }}
-          MC_HUB_S3_SECRET: ${{ secrets.MC_HUB_S3_SECRET }}
+          MC_HUB_S3_ENDPOINT: ${{ secrets.HUB_S3_ENDPOINT || secrets.MC_HUB_S3_ENDPOINT }}
+          MC_HUB_S3_BUCKET: ${{ secrets.HUB_S3_BUCKET || secrets.MC_HUB_S3_BUCKET }}
+          MC_HUB_S3_KEY_ID: ${{ secrets.HUB_S3_KEY_ID || secrets.MC_HUB_S3_KEY_ID }}
+          MC_HUB_S3_SECRET: ${{ secrets.HUB_S3_SECRET || secrets.MC_HUB_S3_SECRET }}
           MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
           MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
         run: bash .mc-build-hub/tools/ci/cache-node.sh start

@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   build:
-    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-build.yml@v1
+    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-build.yml@v1
     with:
       # 共享作用域只是给人看的标签；预热包指纹是自动算的（MC/loader/Gradle/JDK 四要素）
       cache-scope: 'mc1.21.1-neoforge21.1.233'

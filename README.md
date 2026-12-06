@@ -1,17 +1,18 @@
-# mc-build-service —— MC mod 的「黑盒子」构建缓存枢纽
+# dev-build-hub —— 个人多语言云端算力与 R2 缓存枢纽（MC Java Mod · Rust · C/C++）
 
-> **一句话**：把托管 Runner 上"每次从零开始"的昂贵部分（依赖、Gradle 发行版、NeoForm 反混淆、任务输出）
-> 变成**所有项目共享的一份产物**，让冷启动尽可能接近温启动 —— 而且**接入的 mod 项目一行代码都不用改**。
+> **一句话**：让本机 16 GiB 内存专心跑 AI Agent 与轻量增量迭代，把最吃内存/耗时的全量编译、
+> Rust fat-LTO 正式发布、C/C++ 交叉编译与 Minecraft 无头软件 GL 实机验收统统卸载到云端 Runner，
+> **全部三类项目共用同一个免费 Cloudflare R2 桶（免出网费）**，接入项目零源码改动。
 
 ```
-              其它 mod 仓库 ──uses: dkjsiogu/mc-build-service/.github/workflows/reusable-build.yml@v1──┐
-                                                                                                    │
-   ┌────────────────────────────────────────────────────────────────────────────────────────────────┘
+   MC Mod / Rust / C++ 仓库 ──uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-*.yml@v1──┐
+                                                                                                │
+   ┌────────────────────────────────────────────────────────────────────────────────────────────┘
    ▼
-┌───────────────────────┐   L1 依赖层（GH Actions 缓存，同仓库）
-│  reusable-build.yml   │   L2 任务输出层（R2 远程构建缓存，**跨仓库**）
-│  黑盒子 = 本仓库       │   L3 分析产物层（NeoForm 预热包，**跨仓库**）
-└───────────────────────┘
+┌────────────────────────────┐   MC Java Mod : Gradle L1 + R2 HTTP 缓存 + NeoForm/原版资产预热包 + 云端无头棚拍
+│  dkjsiogu/dev-build-hub    │   Rust        : sccache 直连 R2 (sccache/rust/) + fat-LTO 发布产物
+│  公开可复用黑盒子 = 本仓库  │   C / C++     : sccache 直连 R2 (sccache/cpp/)  + CMake/Ninja/CTest/交叉编译
+└────────────────────────────┘
 ```
 
 ---
@@ -34,11 +35,22 @@
 
 ## 30 秒接入
 
-**推荐：一条命令**（自动识别工具链 → 生成 workflow → 配 secret → 告诉你能否直接吃现成的预热包）：
+**推荐：一条命令**（自动识别 **MC Mod / Rust / C++** → 生成对应 workflow → 配 R2 secret）：
 
 ```bash
-tools/onboard.sh --dir /path/to/your-mod-repo     # --dry-run 先看计划，--commit 一步到位
+tools/onboard.sh --dir /path/to/your-repo                  # 自动识别 MC / Rust / C++
+tools/onboard.sh --dir /path/to/your-mod --with-headless   # MC 顺带接入云端无头实机验收
 ```
+
+### 三大生态共用同一个 Cloudflare R2 桶（永久免费 10 GB / 免出网费）
+
+| 生态 | 复用工作流 | R2 桶内前缀 | 卸载掉的本机痛点 |
+| --- | --- | --- | --- |
+| **Java · MC Mod** | `reusable-build.yml` / `reusable-warm-cache.yml` / `reusable-headless.yml` | `cache/` + `pack/` | NeoForm 反混淆（281s→28s）、800MB 原版资产、~4 GiB 无头软件 GL 棚拍 |
+| **Rust** | `reusable-rust.yml` | `sccache/rust/` | 跨仓库共享所有公共 crate 编译产物 + 满血 `fat LTO` release 云端链接 |
+| **C / C++** | `reusable-cpp.yml` | `sccache/cpp/` | CMake + Ninja + CTest + sccache 远程缓存，支持桌面与 STM32 嵌入式交叉编译 |
+
+> **R2 免费防爆建议**：在 Cloudflare R2 桶控制台加一条 Object Lifecycle Rule——前缀 `cache/` 与 `sccache/` 设 **14～21 天自动过期**，`pack/` 同名覆盖无需短过期，长期稳在 5～8 GB（永久免费 10 GB 以内）。
 
 本仓库是**公开**仓库，所以消费方可以**零凭证**直接调它的 reusable workflow
 （公开仓库的 reusable workflow 可被任何仓库调用，含私有仓库 ✓）。
@@ -158,17 +170,22 @@ tools/bench.sh all         # 跑完整冷/温基准矩阵，产出 Markdown 表�
 ```
 gradle/mc-build-hub.init.gradle     ★ 核心接线：强制并行/构建缓存 + 接远程缓存 + 结构性告警
 .github/workflows/
-  reusable-build.yml                ★ 构建入口（workflow_call，支持 configuration-cache 开关与可选资产包）
-  reusable-warm-cache.yml           ★ 预热入口（workflow_call，喂缓存 + 打包预热包 / 可选资产包）
-  reusable-headless.yml             ★ 云端无头实机验收入口（Xvfb + Mesa 软件 GL + 截图/JSON 回传，释放本机内存）
-  selftest.yml                        本仓库自检（每次 push 跑）
+  reusable-build.yml                ★ MC 构建入口（workflow_call，支持 configuration-cache 开关与可选资产包）
+  reusable-warm-cache.yml           ★ MC 预热入口（workflow_call，喂缓存 + 打包预热包 / 可选资产包）
+  reusable-headless.yml             ★ MC 云端无头实机验收入口（Xvfb + Mesa 软件 GL + 截图/JSON 回传，释放本机内存）
+  reusable-rust.yml                 ★ Rust 云端构建/测试/fat-LTO 发布入口（原生 sccache 直连 R2）
+  reusable-cpp.yml                  ★ C/C++ 云端 CMake+Ninja+CTest 入口（原生 sccache 直连 R2，兼容嵌入式）
+  selftest.yml                        三栖全链路自检（每次 push 验 MC + Rust + C++）
 tools/
   bench.sh / report.mjs               冷/温基准 + 日志解析（命中率、五段时间分布）
   warmpack.sh / ci/warmpack-ci.sh     预热包与独立原版资产包打包/还原/上传
   local-cache-server.mjs              自托管缓存节点（与 Worker 同协议，零依赖）
-  selftest.sh                         全链路自检
-  ci/run-gradle.sh                    CI 构建唯一入口（计时/汇总/预检/CC 开关）
-  ci/run-headless.sh                  CI 云端无头实机验收入口（单场景单客户端隔离 + 严格 JSON 判据）
+  selftest.sh                         三栖全链路自检
+  ci/run-gradle.sh                    CI MC 构建唯一入口（计时/汇总/预检/CC 开关）
+  ci/run-headless.sh                  CI MC 云端无头实机验收入口（单场景单客户端隔离 + 严格 JSON 判据）
+  ci/sccache-env.sh                   Rust / C++ 共用的 R2 sccache 接线、预检与命中率统计
+  ci/run-rust.sh                      CI Rust 构建/测试/fat-LTO 发布入口
+  ci/run-cpp.sh                       CI C/C++ CMake+Ninja+CTest 入口
 worker/                              ★ Cloudflare Worker：R2 版 Gradle HTTP 构建缓存
 docs/01-architecture.md               三层模型与设计取舍
 docs/02-hard-facts.md                 ★ 11 条硬事实（含证据与出处）
@@ -192,8 +209,9 @@ tests/fixture/                        自检用最小 Gradle 工程
 | 自托管缓存节点（无 Cloudflare 也能用） | ✅ 本地 + GitHub 端到端验证（冷写入 → 干净 home 全部命中） |
 | 预热包机制 | ✅ 打包/还原/排除规则验证通过（实测 1.4G / 22s 打包） |
 | 冷/温基准 | ✅ 6 场景矩阵完成，数据见上；真·冷启动失败现场见 `evidence/02` |
-| **云端无头实机验收** | ✅ `reusable-headless.yml` + `run-headless.sh` + 独立原版资产包 `assets-mc<版本>.tar.zst`，把 ~4 GiB 软件 GL 截图/AutoShot 卸载到托管 Runner |
-| **仓库可见性** | ✅ 已公开（2026-10-13）⇒ 消费方 `uses: dkjsiogu/mc-build-service/.github/workflows/reusable-build.yml@v1` 零凭证直连；私有场景用 `examples/consumer-private-hub/` |
+| **云端无头实机验收** | ✅ `reusable-headless.yml` + `run-headless.sh` + 独立原版资产包 `assets-mc<版本>.tar.zst`，已在真实 `Arsenal_Graft` 跑通并命中 R2 双包 |
+| **Rust / C++ 云端枢纽** | ✅ `reusable-rust.yml` + `reusable-cpp.yml`（原生 `sccache` 直连同 R2 桶 + fat-LTO release + 嵌入式工具链支持 + 端到端自检） |
+| **仓库可见性** | ✅ 已公开（`dkjsiogu/dev-build-hub`）⇒ 消费方 `uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-*.yml@v1` 零凭证直连 |
 | R2 凭证 | ✅ 已接通实测桶 `buildcach`（各消费仓库按 [docs/05-onboarding.md](docs/05-onboarding.md) 配 7 个 secret 即可直连） |
 
 ## 许可
