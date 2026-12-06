@@ -19,6 +19,7 @@
 #   --project-path <子路径>  多模块仓库里指定子项目，默认 .
 #   --secrets-from <文件>    默认 <hub>/.env.local
 #   --no-secrets             只生成 workflow，不碰 secret
+#   --with-headless [前缀]   顺带生成云端无头实机验收 .github/workflows/hub-headless.yml（默认前缀按项目 mod_id）
 #   --commit                 顺手提交并推送（默认只写文件，留给你 review）
 #   --dry-run                只打印计划，什么都不改
 set -uo pipefail
@@ -28,6 +29,7 @@ HUB_ROOT="$(cd "$HERE/.." && pwd)"
 
 TARGET_DIR=""; TARGET_REPO=""; TASKS="assemble"; JAVA_VER="21"; SCOPE=""; PROJECT_PATH="."
 SECRETS_FROM="$HUB_ROOT/.env.local"; DO_SECRETS=1; DO_COMMIT=0; DRY=0
+WITH_HEADLESS=0; HEADLESS_PREFIX=""
 BRANCH=""
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +42,10 @@ while [[ $# -gt 0 ]]; do
     --project-path) PROJECT_PATH="${2:-}"; shift 2 ;;
     --secrets-from) SECRETS_FROM="${2:-}"; shift 2 ;;
     --no-secrets) DO_SECRETS=0; shift ;;
+    --with-headless)
+      WITH_HEADLESS=1
+      if [[ -n "${2:-}" && "${2:-}" != --* ]]; then HEADLESS_PREFIX="$2"; shift 2; else shift; fi
+      ;;
     --commit) DO_COMMIT=1; shift ;;
     --branch) BRANCH="${2:-}"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
@@ -134,7 +140,12 @@ fi
 say "生成 workflow（项目本身零改动）"
 GEN_BUILD="$TARGET_DIR/.github/workflows/hub-build.yml"
 GEN_WARM="$TARGET_DIR/.github/workflows/hub-warm.yml"
+GEN_HEADLESS="$TARGET_DIR/.github/workflows/hub-headless.yml"
 mkdir -p "$(dirname "$GEN_BUILD")" 2>/dev/null || true
+
+if [[ $WITH_HEADLESS -eq 1 && -z "$HEADLESS_PREFIX" ]]; then
+  HEADLESS_PREFIX="$(grep -hE '^[[:space:]]*mod_id[[:space:]]*=' "$TARGET_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')"
+fi
 
 read -r -d '' BUILD_YML <<YAML || true
 # 由 mc-build-service 的 tools/onboard.sh 生成（$(date -I)）
@@ -188,14 +199,57 @@ jobs:
     secrets: inherit
 YAML
 
+read -r -d '' HEADLESS_YML <<YAML || true
+# 由 mc-build-service 的 tools/onboard.sh 生成（$(date -I)）
+# 把最吃内存的无头实机验收（Xvfb + Mesa 软件 GL）卸载到云端 Runner，复用 R2 预热包 + 原版资产包。
+name: headless-verify (mc-build-hub)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: 场景名（空格或逗号分隔）
+        required: true
+        default: 'coreStudioShot'
+      props:
+        description: 额外 -D 属性（每行一条 key=value，可选）
+        required: false
+        default: ''
+      artifact_name:
+        description: 截图与报告 Artifact 名称
+        required: false
+        default: '${PROJECT_NAME}-headless'
+
+concurrency:
+  group: hub-headless-\${{ github.ref }}-\${{ inputs.artifact_name || '${PROJECT_NAME}-headless' }}
+  cancel-in-progress: true
+
+jobs:
+  headless:
+    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-headless.yml@v1
+    with:
+      scenarios: \${{ inputs.scenarios }}
+      scenario-prop-prefix: '${HEADLESS_PREFIX}'
+      props: \${{ inputs.props }}
+      java-version: '$JAVA_VER'
+      project-path: '$PROJECT_PATH'
+      artifact-name: \${{ inputs.artifact_name || '${PROJECT_NAME}-headless' }}
+    secrets: inherit
+YAML
+
 if [[ $DRY -eq 1 ]]; then
   echo "  [dry-run] 将写入 $GEN_BUILD"; echo "$BUILD_YML" | sed 's/^/    /'
   echo "  [dry-run] 将写入 $GEN_WARM"
+  [[ $WITH_HEADLESS -eq 1 ]] && echo "  [dry-run] 将写入 $GEN_HEADLESS"
 else
   printf '%s\n' "$BUILD_YML" >"$GEN_BUILD"
   printf '%s\n' "$WARM_YML" >"$GEN_WARM"
   ok "已写入 .github/workflows/hub-build.yml"
   ok "已写入 .github/workflows/hub-warm.yml"
+  if [[ $WITH_HEADLESS -eq 1 ]]; then
+    printf '%s\n' "$HEADLESS_YML" >"$GEN_HEADLESS"
+    ok "已写入 .github/workflows/hub-headless.yml"
+  fi
 fi
 
 # ---------------------------------------------------------------- ③ 配 secret
@@ -230,13 +284,17 @@ fi
 # ---------------------------------------------------------------- ④ 提交（可选）
 if [[ $DO_COMMIT -eq 1 ]]; then
   say "提交并推送"
-  run "git -C '$TARGET_DIR' add .github/workflows/hub-build.yml .github/workflows/hub-warm.yml"
+  commit_files=".github/workflows/hub-build.yml .github/workflows/hub-warm.yml"
+  [[ $WITH_HEADLESS -eq 1 ]] && commit_files="$commit_files .github/workflows/hub-headless.yml"
+  run "git -C '$TARGET_DIR' add $commit_files"
   run "git -C '$TARGET_DIR' -c user.name=dkjsiogu -c user.email=dkjsiogu@users.noreply.github.com commit -q -m 'ci: 接入 mc-build-hub（build + 定时预热）'"
   if [[ -n "$BRANCH" ]]; then run "git -C '$TARGET_DIR' push -u origin HEAD:$BRANCH"; else run "git -C '$TARGET_DIR' push"; fi
   ok "已推送"
 else
+  extra_hint=""
+  [[ $WITH_HEADLESS -eq 1 ]] && extra_hint=" .github/workflows/hub-headless.yml"
   say "文件已就位但**未提交**（自己 review 后）：
-  git -C '$TARGET_DIR' add .github/workflows/hub-build.yml .github/workflows/hub-warm.yml
+  git -C '$TARGET_DIR' add .github/workflows/hub-build.yml .github/workflows/hub-warm.yml${extra_hint}
   git -C '$TARGET_DIR' commit -m 'ci: 接入 mc-build-hub'
   git -C '$TARGET_DIR' push"
 fi

@@ -35,6 +35,10 @@ on:
       gradle-jvmargs:
         type: string
         default: ''
+      configuration-cache:
+        description: 是否开启 --configuration-cache（默认 true）
+        type: boolean
+        default: true
       runner:
         type: string
         default: ubuntu-latest
@@ -54,11 +58,17 @@ on:
         description: 是否把 GRADLE_USER_HOME 共享目录打包上传为跨仓库预热包
         type: boolean
         default: true
+      save-assetspack:
+        description: 是否同时把原版静态游戏资产打包上传为跨仓库资产包（供 :test 与云端无头客户端复用）
+        type: boolean
+        default: false
       cache-excludes:
         type: string
         default: |
           caches/build-cache-1
           caches/keyrings
+          caches/neoformruntime/assets
+          caches/forge_gradle/assets
     secrets:
       MC_HUB_S3_ENDPOINT:
         description: R2/S3 端点（无 Worker 时，作业内起代理直连用）
@@ -168,6 +178,7 @@ jobs:
           PROJECT_DIR: project/${{ inputs.project-path }}
           GRADLE_TASKS: ${{ inputs.warm-tasks }}
           GRADLE_JVMARGS: ${{ inputs.gradle-jvmargs }}
+          CONFIGURATION_CACHE: ${{ inputs.configuration-cache }}
         run: bash .mc-build-hub/tools/ci/run-gradle.sh
 
       - name: 打包并上传跨仓库预热包
@@ -182,6 +193,17 @@ jobs:
           echo "name=$name" >>"$GITHUB_OUTPUT"
           bash .mc-build-hub/tools/ci/warmpack-ci.sh save
           echo "### 📦 预热包：\`$name\`" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: 打包并上传跨仓库原版资产包（可选）
+        if: inputs.save-assetspack
+        env:
+          MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
+          MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
+          PROJECT_DIR: project/${{ inputs.project-path }}
+        run: |
+          aname="$(bash .mc-build-hub/tools/ci/warmpack-ci.sh assets-name)"
+          bash .mc-build-hub/tools/ci/warmpack-ci.sh save-assets
+          echo "### 🎨 原版资产包：\`$aname\`" >>"$GITHUB_STEP_SUMMARY"
 
       - name: 上传预热构建日志
         if: always()

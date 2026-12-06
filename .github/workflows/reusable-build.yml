@@ -47,6 +47,10 @@ on:
         description: 追加给 Gradle 的参数
         type: string
         default: ''
+      configuration-cache:
+        description: 是否开启 --configuration-cache（默认 true；若项目 :test 遇 Gradle 9 CC 不兼容可设 false）
+        type: boolean
+        default: true
 
       # ---- 运行环境 ----
       runner:
@@ -74,6 +78,10 @@ on:
         description: 'auto=按指纹取预热包；off=不取（只靠 GH 缓存 + 远程构建缓存）'
         type: string
         default: 'auto'
+      assetspack:
+        description: 'off=不拉原版资产包（默认，assemble 不需要）；auto=按 MC 版本从 R2 拉取（跑 :test 需要资产时推荐）'
+        type: string
+        default: 'off'
       remote-cache-push:
         description: 'auto=仅默认分支推送远程缓存；true/false=强制'
         type: string
@@ -88,6 +96,8 @@ on:
         default: |
           caches/build-cache-1
           caches/keyrings
+          caches/neoformruntime/assets
+          caches/forge_gradle/assets
 
       # ---- 产物 ----
       upload-artifacts:
@@ -227,6 +237,15 @@ jobs:
           WARMPACK: ${{ inputs.warmpack }}
         run: bash .mc-build-hub/tools/ci/warmpack-ci.sh restore
 
+      - name: 恢复跨仓库原版资产包（可选，:test 需要 assetsDir 时开启）
+        if: inputs.assetspack != 'off'
+        env:
+          MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
+          MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
+          PROJECT_DIR: project/${{ inputs.project-path }}
+          ASSETSPACK: ${{ inputs.assetspack }}
+        run: bash .mc-build-hub/tools/ci/warmpack-ci.sh restore-assets
+
       - name: 构建
         id: run
         env:
@@ -236,6 +255,7 @@ jobs:
           PROJECT_DIR: project/${{ inputs.project-path }}
           GRADLE_TASKS: ${{ inputs.gradle-tasks }}
           GRADLE_JVMARGS: ${{ inputs.gradle-jvmargs }}
+          CONFIGURATION_CACHE: ${{ inputs.configuration-cache }}
           EXTRA_ARGS: ${{ inputs.extra-args }}
         run: bash .mc-build-hub/tools/ci/run-gradle.sh
 

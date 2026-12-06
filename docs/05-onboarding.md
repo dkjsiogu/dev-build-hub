@@ -8,7 +8,8 @@
 
 ```bash
 # 在 mc-build-service 目录下，指向你要接入的 mod 仓库
-tools/onboard.sh --dir /path/to/your-mod-repo
+tools/onboard.sh --dir /path/to/your-mod-repo                  # 构建 + 定时预热
+tools/onboard.sh --dir /path/to/your-mod-repo --with-headless  # 顺带接入云端无头实机验收
 ```
 
 它会做完四件事，并把"你这个项目能不能直接吃现成的预热包"告诉你：
@@ -108,6 +109,20 @@ gh workflow run 'build (mc-build-hub)'        # 这次就该看到"远程缓存�
 3. **"启动"段很小（几秒）** —— 如果仍是 60~90 秒，说明 L1/L3 没生效（依赖/发行版还在重下）。
 
 参考值（真实托管 Runner、真实 mod、`assemble`）：冷启动 281s → 接上 R2 后 **28s**（`evidence/04`）。
+
+## 云端无头实机验收（把 ~4 GiB 软件 GL 卸载到托管 Runner）
+
+本机内存吃紧或多项目并行时，可以把 AutoShot / `coreStudioShot` 直接甩到 GitHub 托管 Runner（公开仓库免费 4 核 16 GiB），自动复用同一套 R2 预热包与独立原版资产包（`assets-mc<版本>.tar.zst`，首次未命中后自动回传 R2）：
+
+```bash
+# 拷模板（或用 onboard.sh --with-headless 自动生成）
+cp examples/consumer/.github/workflows/headless-shot.yml <你的仓库>/.github/workflows/
+
+# 手动触发云端棚拍并下载截图 Artifact
+gh workflow run 'headless-verify (mc-build-hub)' --repo dkjsiogu/<你的仓库> \
+  -f scenarios=coreStudioShot \
+  -f props=$'arsenalgraft.coreStudioTag=cloud1\narsenalgraft.coreStudioRoutes=magic'
+```
 
 ## FAQ
 

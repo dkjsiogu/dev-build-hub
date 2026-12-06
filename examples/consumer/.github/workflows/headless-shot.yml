@@ -1,0 +1,44 @@
+# 消费者模板 ③：云端无头实机验收 / 渲染棚拍（放进你的 mod 仓库 .github/workflows/headless-shot.yml）
+# =====================================================================================
+# 用途：本机 15 GiB 内存吃紧或多项目并行开发时，把最吃内存的软件 GL 无头客户端
+#       （AutoShot / coreStudioShot，峰值 ~4 GiB）直接卸载到 GitHub 云端 Runner（16 GiB），
+#       复用同一套 R2 预热包 + 原版资产包，跑完直接从 Artifacts 下载截图和校验报告。
+#
+# 手动触发示例（CLI）：
+#   gh workflow run headless-shot.yml -f scenarios=coreStudioShot \
+#     -f props=$'arsenalgraft.coreStudioTag=cloud1\narsenalgraft.coreStudioRoutes=magic'
+name: headless-verify (mc-build-hub)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: 无头场景名（空格或逗号分隔，如 coreStudioShot 或 terminalShot conquestShot）
+        required: true
+        default: 'coreStudioShot'
+      props:
+        description: 额外 -D 属性（每行一条 key=value，可选）
+        required: false
+        default: ''
+      artifact_name:
+        description: 截图与报告 Artifact 名称
+        required: false
+        default: 'headless-shots'
+
+concurrency:
+  group: headless-${{ github.ref }}-${{ inputs.artifact_name || 'headless-shots' }}
+  cancel-in-progress: true
+
+jobs:
+  headless:
+    uses: dkjsiogu/mc-build-service/.github/workflows/reusable-headless.yml@v1
+    with:
+      scenarios: ${{ inputs.scenarios }}
+      scenario-prop-prefix: 'arsenalgraft'
+      props: ${{ inputs.props }}
+      java-version: '21'
+      warmpack: 'auto'
+      assetspack: 'auto'
+      save-assetspack: 'auto'
+      artifact-name: ${{ inputs.artifact_name || 'headless-shots' }}
+    secrets: inherit

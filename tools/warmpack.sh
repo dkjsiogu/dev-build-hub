@@ -11,6 +11,9 @@
 #   tools/warmpack.sh list-dirs                              # 打印纳入快照的目录清单
 #   tools/warmpack.sh pack <gradle-home> <out.tar.zst> [project-dir]
 #   tools/warmpack.sh restore <in.tar.zst> <gradle-home>
+#   tools/warmpack.sh assets-key [project-dir]               # 打印原版静态资产包键（如 mc1.21.1）
+#   tools/warmpack.sh pack-assets <gradle-home> <out.tar.zst> [project-dir]
+#   tools/warmpack.sh restore-assets <in.tar.zst> <gradle-home>
 #
 # 设计取舍：
 #   - 不收 caches/build-cache-1（本地构建缓存）：那是"每台机器一份"的易变目录，
@@ -31,6 +34,11 @@ SHARED_DIRS=(
   "caches/forge_gradle"    # ForgeGradle/NeoGradle 家族的大头
   "caches/jars-9"          # 构建脚本编译产物
 )
+# 静态原版游戏资产目录（材质/音效/语言，约 800MB，只跟 MC 版本有关，与代码构建包分离管理）
+ASSET_DIRS=(
+  "caches/neoformruntime/assets"
+  "caches/forge_gradle/assets"
+)
 # caches/<gradle版本> 例如 caches/9.2.0：Gradle 生成的 API jar，按版本目录动态纳入
 EXCLUDE_ARGS=(
   --exclude='*.lock'
@@ -42,6 +50,10 @@ EXCLUDE_ARGS=(
   --exclude='*/configuration-cache/*'
   --exclude='*/.tmp/*'
   --exclude='*/gc.properties'
+  --exclude='caches/neoformruntime/assets'
+  --exclude='caches/neoformruntime/assets/*'
+  --exclude='caches/forge_gradle/assets'
+  --exclude='caches/forge_gradle/assets/*'
 )
 
 die() { echo "warmpack: $*" >&2; exit 1; }
@@ -128,10 +140,67 @@ restore() {
   echo "warmpack: 还原完成 → $home（$((t1 - t0))s，$(du -sh "$home" 2>/dev/null | cut -f1)）" >&2
 }
 
+assets_key() {
+  local project="${1:-.}"
+  local props="$project/gradle.properties"
+  local mc=""
+  if [[ -f "$props" ]]; then
+    mc="$(grep -hE '^[[:space:]]*(minecraft_version|mc_version)[[:space:]]*=' "$props" 2>/dev/null \
+      | head -1 | cut -d= -f2 | tr -d '[:space:]')"
+  fi
+  if [[ -n "$mc" ]]; then
+    echo "mc${mc}"
+  else
+    echo "mc-unknown"
+  fi
+}
+
+pack_assets() {
+  local home="$1" out="$2" project="${3:-.}"
+  [[ -d "$home" ]] || die "GRADLE_USER_HOME 不存在：$home"
+  command -v zstd >/dev/null || die "需要 zstd（apt install zstd）"
+
+  local present=() d
+  for d in "${ASSET_DIRS[@]}"; do
+    [[ -d "$home/$d" ]] && present+=("$d")
+  done
+  [[ ${#present[@]} -gt 0 ]] || die "没有可打包的原版资产目录（$home 下未找到 neoformruntime/assets 或 forge_gradle/assets）"
+
+  mkdir -p "$(dirname "$out")"
+  local t0 t1 key
+  key="$(assets_key "$project")"
+  t0=$(date +%s)
+  echo "warmpack: 打包原版静态资产（${key}，${#present[@]} 个目录）→ $out" >&2
+  printf '%s\n' "${present[@]}" > "${out}.manifest"
+  echo "assets_key=$key" >> "${out}.manifest"
+  echo "created=$(date -Iseconds)" >> "${out}.manifest"
+
+  # -h 解引用符号链接，兼容本机 devbox 将 assets 软链到共享目录的场景
+  tar -h -C "$home" -cf - --exclude='*.lock' --exclude='*.tmp' "${present[@]}" \
+    | zstd -T0 -"$ZSTD_LEVEL" -q -o "$out" -f
+  t1=$(date +%s)
+  echo "warmpack: 原版资产打包完成，$(du -h "$out" | cut -f1)，耗时 $((t1 - t0))s" >&2
+}
+
+restore_assets() {
+  local archive="$1" home="$2"
+  [[ -f "$archive" ]] || die "原版资产包不存在：$archive"
+  command -v zstd >/dev/null || die "需要 zstd"
+  mkdir -p "$home"
+  local t0 t1
+  t0=$(date +%s)
+  zstd -dc "$archive" | tar -C "$home" -xf -
+  t1=$(date +%s)
+  echo "warmpack: 原版资产还原完成 → $home（$((t1 - t0))s）" >&2
+}
+
 case "${1:-}" in
-  fingerprint) fingerprint "${2:-.}" ;;
-  list-dirs)   list_dirs "${2:-}" ;;
-  pack)        [[ $# -ge 3 ]] || die "用法: warmpack.sh pack <gradle-home> <out.tar.zst> [project-dir]"; pack "$2" "$3" "${4:-.}" ;;
-  restore)     [[ $# -ge 3 ]] || die "用法: warmpack.sh restore <in.tar.zst> <gradle-home>"; restore "$2" "$3" ;;
-  *)           sed -n '2,30p' "$0"; exit 2 ;;
+  fingerprint)    fingerprint "${2:-.}" ;;
+  list-dirs)      list_dirs "${2:-}" ;;
+  pack)           [[ $# -ge 3 ]] || die "用法: warmpack.sh pack <gradle-home> <out.tar.zst> [project-dir]"; pack "$2" "$3" "${4:-.}" ;;
+  restore)        [[ $# -ge 3 ]] || die "用法: warmpack.sh restore <in.tar.zst> <gradle-home>"; restore "$2" "$3" ;;
+  assets-key)     assets_key "${2:-.}" ;;
+  pack-assets)    [[ $# -ge 3 ]] || die "用法: warmpack.sh pack-assets <gradle-home> <out.tar.zst> [project-dir]"; pack_assets "$2" "$3" "${4:-.}" ;;
+  restore-assets) [[ $# -ge 3 ]] || die "用法: warmpack.sh restore-assets <in.tar.zst> <gradle-home>"; restore_assets "$2" "$3" ;;
+  *)              sed -n '2,30p' "$0"; exit 2 ;;
 esac

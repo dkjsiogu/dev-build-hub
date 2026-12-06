@@ -81,7 +81,9 @@ gh workflow run warm-cache.yml && gh workflow run build.yml
 |---|---|---|---|
 | **L1 依赖层** | 依赖 jar、Gradle 发行版、transforms、build-logic | `gradle/actions/setup-gradle`（`cache-provider: basic`，MIT） | ❌ 同仓库 |
 | **L2 任务输出层** | `compileJava`、NeoForm 各阶段… 的产物 | `gradle/mc-build-hub.init.gradle` + R2（Worker 或作业内直连代理） | ✅ |
-| **L3 分析产物层** | NeoForm 反混淆/重编译产物、依赖、发行版（实测 1.2G+） | `tools/warmpack.sh`（`warmpack-<指纹>.tar.zst`） | ✅ |
+| **L3 分析产物层** | NeoForm 反混淆/重编译产物、依赖、发行版（实测 540MB 压缩包） | `tools/warmpack.sh`（`warmpack-<指纹>.tar.zst`） | ✅ |
+| **L3b 原版资产层** | 原版静态游戏资产（材质/音效/语言，约 800MB，与代码包分离） | `tools/warmpack.sh pack-assets`（`assets-mc<版本>.tar.zst`） | ✅ |
+| **L4 云端无头实机** | Xvfb + Mesa 软件 GL 跑 `runClient`（AutoShot / 棚拍）+ 严格 JSON 判据 + 截图 Artifact 回传 | `.github/workflows/reusable-headless.yml` + `tools/ci/run-headless.sh` | ✅ |
 
 外加两件"让收益可见、可核对"的事：
 
@@ -156,15 +158,17 @@ tools/bench.sh all         # 跑完整冷/温基准矩阵，产出 Markdown 表�
 ```
 gradle/mc-build-hub.init.gradle     ★ 核心接线：强制并行/构建缓存 + 接远程缓存 + 结构性告警
 .github/workflows/
-  reusable-build.yml                ★ 构建入口（workflow_call）
-  reusable-warm-cache.yml           ★ 预热入口（workflow_call，喂缓存 + 打包预热包）
+  reusable-build.yml                ★ 构建入口（workflow_call，支持 configuration-cache 开关与可选资产包）
+  reusable-warm-cache.yml           ★ 预热入口（workflow_call，喂缓存 + 打包预热包 / 可选资产包）
+  reusable-headless.yml             ★ 云端无头实机验收入口（Xvfb + Mesa 软件 GL + 截图/JSON 回传，释放本机内存）
   selftest.yml                        本仓库自检（每次 push 跑）
 tools/
   bench.sh / report.mjs               冷/温基准 + 日志解析（命中率、五段时间分布）
-  warmpack.sh / ci/warmpack-ci.sh     预热包打包/还原/上传
+  warmpack.sh / ci/warmpack-ci.sh     预热包与独立原版资产包打包/还原/上传
   local-cache-server.mjs              自托管缓存节点（与 Worker 同协议，零依赖）
   selftest.sh                         全链路自检
-  ci/run-gradle.sh                    CI 侧唯一入口（计时/汇总/预检）
+  ci/run-gradle.sh                    CI 构建唯一入口（计时/汇总/预检/CC 开关）
+  ci/run-headless.sh                  CI 云端无头实机验收入口（单场景单客户端隔离 + 严格 JSON 判据）
 worker/                              ★ Cloudflare Worker：R2 版 Gradle HTTP 构建缓存
 docs/01-architecture.md               三层模型与设计取舍
 docs/02-hard-facts.md                 ★ 11 条硬事实（含证据与出处）
@@ -188,8 +192,9 @@ tests/fixture/                        自检用最小 Gradle 工程
 | 自托管缓存节点（无 Cloudflare 也能用） | ✅ 本地 + GitHub 端到端验证（冷写入 → 干净 home 全部命中） |
 | 预热包机制 | ✅ 打包/还原/排除规则验证通过（实测 1.4G / 22s 打包） |
 | 冷/温基准 | ✅ 6 场景矩阵完成，数据见上；真·冷启动失败现场见 `evidence/02` |
+| **云端无头实机验收** | ✅ `reusable-headless.yml` + `run-headless.sh` + 独立原版资产包 `assets-mc<版本>.tar.zst`，把 ~4 GiB 软件 GL 截图/AutoShot 卸载到托管 Runner |
 | **仓库可见性** | ✅ 已公开（2026-10-13）⇒ 消费方 `uses: dkjsiogu/mc-build-service/.github/workflows/reusable-build.yml@v1` 零凭证直连；私有场景用 `examples/consumer-private-hub/` |
-| R2 凭证 | ⏳ 待你在 Cloudflare 侧建桶后填 secret（"到时候再配置"） |
+| R2 凭证 | ✅ 已接通实测桶 `buildcach`（各消费仓库按 [docs/05-onboarding.md](docs/05-onboarding.md) 配 7 个 secret 即可直连） |
 
 ## 许可
 

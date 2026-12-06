@@ -1,6 +1,10 @@
 # 本地/CI 现场（基准数据、模拟 Runner 的 GRADLE_USER_HOME、日志）
 .bench/
 .cache-node/
+/hub-build.log
+/hub-stats.json
+hub-cache-node.*
+hub-headless-*.log
 
 # 构建产物
 build/

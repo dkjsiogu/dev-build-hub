@@ -20,6 +20,7 @@ HUB_ROOT="$(cd "$HERE/../.." && pwd)"
 
 PROJECT_DIR="${PROJECT_DIR:-project}"
 GRADLE_TASKS="${GRADLE_TASKS:-build}"
+CONFIGURATION_CACHE="${CONFIGURATION_CACHE:-true}"
 PROFILE="${PROFILE:-1}"
 LOG="${LOG:-$PWD/hub-build.log}"
 STATS_OUT="${STATS_OUT:-$PWD/hub-stats.json}"
@@ -28,7 +29,11 @@ EXTRA_ARGS="${EXTRA_ARGS:-}"
 [[ -d "$PROJECT_DIR" ]] || { echo "::error::项目目录不存在：$PROJECT_DIR"; exit 2; }
 [[ -x "$PROJECT_DIR/gradlew" ]] || { echo "::error::$PROJECT_DIR 下没有可执行的 gradlew（CI 里别忘 chmod +x gradlew）"; exit 2; }
 
-ARGS=(--configuration-cache --build-cache --console=plain)
+ARGS=(--build-cache --console=plain)
+case "${CONFIGURATION_CACHE,,}" in
+  false|0|off|no) ARGS+=(--no-configuration-cache) ;;
+  *)              ARGS+=(--configuration-cache) ;;
+esac
 [[ "$PROFILE" == "1" ]] && ARGS+=(--profile)
 if [[ -n "${GRADLE_JVMARGS:-}" ]]; then
   ARGS+=("-Dorg.gradle.jvmargs=$GRADLE_JVMARGS")

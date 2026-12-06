@@ -32,7 +32,10 @@ json() { node -e "const r=require(process.argv[1]);process.exit(($2)?0:1)" "$1" 
 
 NODE_PID=""
 cleanup() {
-  [[ -n "$NODE_PID" ]] && kill "$NODE_PID" 2>/dev/null
+  if [[ -n "$NODE_PID" ]]; then
+    kill "$NODE_PID" 2>/dev/null || true
+    wait "$NODE_PID" 2>/dev/null || true
+  fi
   if [[ $KEEP -eq 0 ]]; then rm -rf "$TMP"; else echo "（保留现场：$TMP）"; fi
 }
 trap cleanup EXIT
@@ -67,10 +70,11 @@ else
 fi
 
 yaml_fail=0
-for f in "$ROOT"/.github/workflows/*.yml; do
+for f in "$ROOT"/.github/workflows/*.yml "$ROOT"/examples/consumer/.github/workflows/*.yml "$ROOT"/examples/consumer-private-hub/.github/workflows/*.yml; do
   python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1],encoding='utf-8'))" "$f" 2>/dev/null || { bad "YAML 解析失败：${f#$ROOT/}"; yaml_fail=1; }
 done
-[[ $yaml_fail -eq 0 ]] && ok "workflow YAML 全部可解析"
+[[ $yaml_fail -eq 0 ]] && ok "workflow YAML 全部可解析（含 headless 与消费者模板）"
+assert "cache-node.sh 密钥走环境变量而非命令行参数" bash -c "! grep -qE -- '--s3-secret|--token' '$ROOT/tools/ci/cache-node.sh'"
 
 # ---------------------------------------------------------------- ② 缓存节点协议
 sec "② 缓存节点一致性（含鉴权）"
@@ -146,18 +150,82 @@ assert_log "配置缓存被复用/存储" "$TMP/run2/hub-build.log" 'Reusing con
 sec "④b 报告口径"
 assert "report.mjs --json 可输出" node "$ROOT/tools/report.mjs" "$TMP/run2/hub-build.log" --json
 assert_log "report.mjs --markdown 出表格" <(node "$ROOT/tools/report.mjs" "$TMP/run2/hub-build.log" --markdown) 'mc-build-hub 构建报告'
+mkdir -p "$TMP/run-nocc"
+( cd "$TMP/run-nocc" && PROJECT_DIR="$PROJECT" GRADLE_USER_HOME="$HOME_B" MC_HUB_CACHE_URL="$CACHE_URL" \
+  MC_HUB_CACHE_PUSH=false CONFIGURATION_CACHE=false GRADLE_TASKS=compileJava bash "$ROOT/tools/ci/run-gradle.sh" ) >"$TMP/run-nocc.out" 2>&1 \
+  && ok "CONFIGURATION_CACHE=false 开关生效（兼容 :test 禁用 CC 场景）" \
+  || bad "CONFIGURATION_CACHE=false 开关失败"
 
-# ---------------------------------------------------------------- ⑤ 预热包往返
-sec "⑤ 预热包打包/还原"
+# ---------------------------------------------------------------- ⑤ 预热包往返（含独立原版资产包分离验证）
+sec "⑤ 预热包与独立原版资产包往返"
 marker="$HOME_A/caches/modules-2/.hub-selftest-marker"
 mkdir -p "$(dirname "$marker")" && echo "marker-$(date +%s)" >"$marker"
+# 构造模拟的原版静态资产目录：常规预热包必须排除它，独立资产包必须精准打包并还原它
+assets_real="$TMP/shared-assets"
+mkdir -p "$assets_real/indexes" "$assets_real/objects/ab"
+echo '{"objects":{}}' >"$assets_real/indexes/17.json"
+echo "dummy-sound" >"$assets_real/objects/ab/abcdef"
+mkdir -p "$HOME_A/caches/neoformruntime"
+ln -s "$assets_real" "$HOME_A/caches/neoformruntime/assets"
+
 bash "$ROOT/tools/warmpack.sh" pack "$HOME_A" "$TMP/wp.tar.zst" "$ROOT/tests/fixture" >"$TMP/pack.log" 2>&1
-[[ -s "$TMP/wp.tar.zst" ]] && ok "打包成功（$(du -h "$TMP/wp.tar.zst" | cut -f1)）" || bad "打包失败"
+[[ -s "$TMP/wp.tar.zst" ]] && ok "常规预热包打包成功（$(du -h "$TMP/wp.tar.zst" | cut -f1)）" || bad "常规预热包打包失败"
 HOME_C="$TMP/home-c"; mkdir -p "$HOME_C"
 bash "$ROOT/tools/warmpack.sh" restore "$TMP/wp.tar.zst" "$HOME_C" >"$TMP/restore.log" 2>&1
 assert "还原后 marker 内容一致" grep -q "marker-" "$HOME_C/caches/modules-2/.hub-selftest-marker"
 assert "还原后不含 lock 文件（排除规则生效）" bash -c "! find '$HOME_C' -name '*.lock' | grep -q ."
 assert "还原后不含 build-cache-1（分离关注点）" bash -c "[[ ! -d '$HOME_C/caches/build-cache-1' ]]"
+assert "常规预热包已排除 neoformruntime/assets（防包体膨胀）" bash -c "[[ ! -e '$HOME_C/caches/neoformruntime/assets' ]]"
+
+akey="$(bash "$ROOT/tools/warmpack.sh" assets-key "$TMP/other")"
+[[ "$akey" == "mc1.20.1" ]] && ok "assets-key 正确提取 MC 版本（$akey）" || bad "assets-key 异常：$akey"
+bash "$ROOT/tools/warmpack.sh" pack-assets "$HOME_A" "$TMP/assets.tar.zst" "$TMP/other" >"$TMP/pack-assets.log" 2>&1
+[[ -s "$TMP/assets.tar.zst" ]] && ok "独立原版资产包打包成功（兼容软链目录）" || bad "独立原版资产包打包失败"
+HOME_D="$TMP/home-d"; mkdir -p "$HOME_D"
+bash "$ROOT/tools/warmpack.sh" restore-assets "$TMP/assets.tar.zst" "$HOME_D" >"$TMP/restore-assets.log" 2>&1
+assert "原版资产包还原后 indexes/17.json 完整" test -f "$HOME_D/caches/neoformruntime/assets/indexes/17.json"
+assert "原版资产包还原后 objects 完整" grep -q "dummy-sound" "$HOME_D/caches/neoformruntime/assets/objects/ab/abcdef"
+
+# ---------------------------------------------------------------- ⑥ 云端无头验收判据（真绿 / 真红 / 空断言拦截）
+sec "⑥ 云端无头验收判据（run-headless.sh）"
+MOCK_PROJ="$TMP/mock-headless"
+mkdir -p "$MOCK_PROJ/run/validation" "$MOCK_PROJ/run/screenshots"
+mock_pass_cmd='
+  mkdir -p run/validation run/screenshots
+  printf "{\"status\":\"PASS\",\"completion\":true,\"checks\":[{\"name\":\"render\",\"passed\":true,\"detail\":\"ok\"}]}\n" > "run/validation/${HEADLESS_BATCH}.json"
+  printf "PNG" > "run/screenshots/${HEADLESS_BATCH}.png"
+'
+( cd "$TMP" && PROJECT_DIR="$MOCK_PROJ" SCENARIOS="coreStudioShot,terminalShot" \
+  LOG_DIR="$TMP/hlogs-pass" SUMMARY_OUT="$TMP/hsum-pass.json" GITHUB_STEP_SUMMARY="$TMP/hsum-pass.md" \
+  HEADLESS_CMD_OVERRIDE="$mock_pass_cmd" bash "$ROOT/tools/ci/run-headless.sh" ) >"$TMP/h-pass.out" 2>&1 \
+  && ok "run-headless.sh：双场景单客户端隔离 PASS 通过" || bad "run-headless.sh：PASS 场景误判失败"
+json "$TMP/hsum-pass.json" "r.result==='PASS' && r.passed===2 && r.failed===0 && r.screenshots===2" \
+  && ok "run-headless.sh：汇总 JSON 读数准确（passed=2, screenshots=2）" || bad "run-headless.sh：汇总 JSON 异常"
+assert_log "run-headless.sh：生成 Markdown Step Summary 表格" "$TMP/hsum-pass.md" '云端无头验收报告（PASS）'
+
+mock_fail_cmd='
+  mkdir -p run/validation
+  printf "{\"status\":\"PASS\",\"completion\":true,\"checks\":[{\"name\":\"frame\",\"passed\":false,\"detail\":\"missing\"}]}\n" > "run/validation/${HEADLESS_BATCH}.json"
+'
+if ( cd "$TMP" && PROJECT_DIR="$MOCK_PROJ" SCENARIOS="badShot" \
+  LOG_DIR="$TMP/hlogs-fail" SUMMARY_OUT="$TMP/hsum-fail.json" \
+  HEADLESS_CMD_OVERRIDE="$mock_fail_cmd" bash "$ROOT/tools/ci/run-headless.sh" ) >"$TMP/h-fail.out" 2>&1; then
+  bad "run-headless.sh：含失败断言却放行（假绿）"
+else
+  ok "run-headless.sh：含失败断言正确判红"
+fi
+
+mock_vacuous_cmd='
+  mkdir -p run/validation
+  printf "{\"status\":\"PASS\",\"completion\":true,\"checks\":[]}\n" > "run/validation/${HEADLESS_BATCH}.json"
+'
+if ( cd "$TMP" && PROJECT_DIR="$MOCK_PROJ" SCENARIOS="emptyShot" \
+  LOG_DIR="$TMP/hlogs-vac" SUMMARY_OUT="$TMP/hsum-vac.json" \
+  HEADLESS_CMD_OVERRIDE="$mock_vacuous_cmd" bash "$ROOT/tools/ci/run-headless.sh" ) >"$TMP/h-vac.out" 2>&1; then
+  bad "run-headless.sh：空断言无豁免却放行（假绿）"
+else
+  ok "run-headless.sh：空断言无豁免正确拦截"
+fi
 
 # ---------------------------------------------------------------- 汇总
 printf '\n\033[1m自检结果：%d 通过 / %d 失败\033[0m\n' "$PASS" "$FAIL"

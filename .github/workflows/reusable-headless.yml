@@ -1,0 +1,320 @@
+# mc-build-hub · 可复用云端无头实机验收工作流（Xvfb + Mesa 软件 GL + 截图/JSON 产物回传）
+# =====================================================================================
+# 解决什么痛点：
+#   本机 15~16 GiB 内存下，桌面 + 浏览器 + AI 工具开满后只剩 4~5 GiB，无头 MC 软件 GL 峰值
+#   约 4 GiB 极易触发内存守卫或换页卡死；多个 mod 并行开发时更是只能排队。
+#   本工作流把最吃内存的无头实机验收（AutoShot / coreStudioShot / 渲染棚拍）卸载到
+#   GitHub 托管 Runner（公开仓库免费 4 核 16 GiB），直接复用同一套 R2 预热包 + 原版资产包，
+#   跑完自动把截图、JSON 报告和日志打包成 Artifact 下载查看，本机占 0 MB 内存。
+name: mc-build-hub · reusable headless verification
+
+on:
+  workflow_call:
+    inputs:
+      # ---- 黑盒子自身 ----
+      hub-repository:
+        description: 黑盒子仓库（默认本仓库）
+        type: string
+        default: dkjsiogu/mc-build-service
+      hub-ref:
+        description: 黑盒子版本（建议钉 tag，如 v1）
+        type: string
+        default: v1
+
+      # ---- 被测项目与场景 ----
+      project-path:
+        description: 仓库内项目子路径（默认仓库根）
+        type: string
+        default: '.'
+      scenarios:
+        description: 要运行的无头场景列表（空格或逗号分隔，如 "coreStudioShot"；留空则按 extra-args/props 启动）
+        type: string
+        default: ''
+      scenario-prop-prefix:
+        description: 场景系统属性前缀（默认 arsenalgraft，会自动拼 -D<前缀>.<场景>=true；其他项目按需覆盖或留空）
+        type: string
+        default: 'arsenalgraft'
+      one-client-per-scenario:
+        description: 每个场景单独起一次客户端，避免多场景互相干扰（强烈建议保持 true）
+        type: boolean
+        default: true
+      world:
+        description: 可选 quickPlaySingleplayer 存档名（云端干净检出一般留空，由场景自动新建世界）
+        type: string
+        default: ''
+      gui-scale:
+        description: 可选 validationGuiScale（如 "2"）
+        type: string
+        default: ''
+      props:
+        description: 额外 -D 系统属性（每行一条 key=value，如 arsenalgraft.coreStudioRoutes=magic）
+        type: string
+        default: ''
+      gradle-task:
+        description: 启动客户端的 Gradle 任务（默认 runClient）
+        type: string
+        default: 'runClient'
+      gradle-jvmargs:
+        description: 可选覆盖 org.gradle.jvmargs
+        type: string
+        default: ''
+      extra-args:
+        description: 追加给 Gradle 的额外参数
+        type: string
+        default: ''
+
+      # ---- 虚拟显示与判定 ----
+      screen-spec:
+        description: Xvfb 虚拟屏幕规格（默认 1600x900x24）
+        type: string
+        default: '1600x900x24'
+      scenario-timeout-seconds:
+        description: 单次客户端硬超时秒数（默认 900）
+        type: number
+        default: 900
+      lp-num-threads:
+        description: Mesa llvmpipe 渲染线程数（默认 4）
+        type: number
+        default: 4
+      verify-validation:
+        description: 'auto=有场景即按 run/validation/<场景>.json 严格判定；true/false=强制'
+        type: string
+        default: 'auto'
+
+      # ---- 运行环境 ----
+      runner:
+        type: string
+        default: ubuntu-latest
+      java-version:
+        type: string
+        default: '21'
+      java-distribution:
+        type: string
+        default: temurin
+      timeout-minutes:
+        type: number
+        default: 60
+
+      # ---- 缓存与预热包 ----
+      warmpack:
+        description: 'auto=按工具链指纹从 R2 拉取代码/NeoForm 预热包；off=跳过'
+        type: string
+        default: 'auto'
+      assetspack:
+        description: 'auto=按 MC 版本从 R2 拉取原版静态资产包（省 800MB 重复下载）；off=跳过'
+        type: string
+        default: 'auto'
+      save-assetspack:
+        description: 'auto=未命中原版资产包时自动回传到 R2 供后续复用；true=总是回传；false=不回传'
+        type: string
+        default: 'auto'
+      cache-excludes:
+        type: string
+        default: |
+          caches/build-cache-1
+          caches/keyrings
+          caches/neoformruntime/assets
+          caches/forge_gradle/assets
+
+      # ---- 截图与报告产物 ----
+      artifact-name:
+        description: 上传的截图与报告 Artifact 名称
+        type: string
+        default: headless-verification
+      artifact-retention-days:
+        type: number
+        default: 14
+      screenshot-path:
+        description: 相对项目根的截图目录
+        type: string
+        default: 'run/screenshots'
+      validation-path:
+        description: 相对项目根的校验 JSON 目录
+        type: string
+        default: 'run/validation'
+
+    secrets:
+      MC_HUB_S3_ENDPOINT:
+        required: false
+      MC_HUB_S3_BUCKET:
+        required: false
+      MC_HUB_S3_KEY_ID:
+        required: false
+      MC_HUB_S3_SECRET:
+        required: false
+      MC_HUB_CACHE_URL:
+        required: false
+      MC_HUB_CACHE_USER:
+        required: false
+      MC_HUB_CACHE_PASS:
+        required: false
+      MC_HUB_CC_KEY:
+        required: false
+      MC_HUB_TOKEN:
+        required: false
+
+    outputs:
+      result:
+        description: 验收总结果（PASS / FAIL）
+        value: ${{ jobs.headless.outputs.result }}
+      passed-count:
+        value: ${{ jobs.headless.outputs.passed-count }}
+      failed-count:
+        value: ${{ jobs.headless.outputs.failed-count }}
+      screenshot-count:
+        value: ${{ jobs.headless.outputs.screenshot-count }}
+      wall-seconds:
+        value: ${{ jobs.headless.outputs.wall-seconds }}
+
+permissions:
+  contents: read
+
+jobs:
+  headless:
+    name: headless-verify
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      result: ${{ steps.run.outputs.result }}
+      passed-count: ${{ steps.run.outputs.passed-count }}
+      failed-count: ${{ steps.run.outputs.failed-count }}
+      screenshot-count: ${{ steps.run.outputs.screenshot-count }}
+      wall-seconds: ${{ steps.run.outputs.wall-seconds }}
+    steps:
+      - name: 检出被测项目
+        uses: actions/checkout@v7
+        with:
+          path: project
+          fetch-depth: 1
+
+      - name: 安装 JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: ${{ inputs.java-distribution }}
+          java-version: ${{ inputs.java-version }}
+
+      - name: 安装 Xvfb 与 Mesa 软件 GL 依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            xvfb mesa-utils libgl1-mesa-dri libglx-mesa0 libegl1 \
+            libxrandr2 libxcursor1 libxinerama1 libxi6 libxxf86vm1 libopenal1 zstd
+
+      - name: 配置 Gradle（依赖层缓存）
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+          cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
+          cache-encryption-key: ${{ secrets.MC_HUB_CC_KEY }}
+          cache-cleanup: on-success
+          gradle-home-cache-excludes: ${{ inputs.cache-excludes }}
+          validate-wrappers: true
+          add-job-summary: always
+
+      - name: 检出黑盒子
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.hub-repository }}
+          ref: ${{ inputs.hub-ref }}
+          path: .mc-build-hub
+          token: ${{ secrets.MC_HUB_TOKEN || github.token }}
+
+      - name: 解析缓存地址
+        run: |
+          url="${{ secrets.MC_HUB_CACHE_URL }}"
+          if [ -n "$url" ]; then
+            echo "MC_HUB_CACHE_URL=$url" >>"$GITHUB_ENV"
+            echo "使用现成缓存地址：$url"
+          else
+            echo "未提供现成缓存地址；若配置了 MC_HUB_S3_*，下一步会在作业内起 R2 直连代理"
+          fi
+
+      - name: 启动 R2 直连代理
+        env:
+          MC_HUB_S3_ENDPOINT: ${{ secrets.MC_HUB_S3_ENDPOINT }}
+          MC_HUB_S3_BUCKET: ${{ secrets.MC_HUB_S3_BUCKET }}
+          MC_HUB_S3_KEY_ID: ${{ secrets.MC_HUB_S3_KEY_ID }}
+          MC_HUB_S3_SECRET: ${{ secrets.MC_HUB_S3_SECRET }}
+          MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
+          MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
+        run: bash .mc-build-hub/tools/ci/cache-node.sh start
+
+      - name: 装 init 脚本
+        run: |
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp .mc-build-hub/gradle/mc-build-hub.init.gradle \
+             "$GRADLE_USER_HOME/init.d/00-mc-build-hub.init.gradle"
+
+      - name: 恢复跨仓库预热包（NeoForm / 依赖快照）
+        if: inputs.warmpack != 'off'
+        env:
+          MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
+          MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
+          PROJECT_DIR: project/${{ inputs.project-path }}
+          WARMPACK: ${{ inputs.warmpack }}
+        run: bash .mc-build-hub/tools/ci/warmpack-ci.sh restore
+
+      - name: 恢复跨仓库原版资产包（材质 / 音效 / 语言）
+        id: assets
+        if: inputs.assetspack != 'off'
+        env:
+          MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
+          MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
+          PROJECT_DIR: project/${{ inputs.project-path }}
+          ASSETSPACK: ${{ inputs.assetspack }}
+        run: bash .mc-build-hub/tools/ci/warmpack-ci.sh restore-assets
+
+      - name: 运行云端无头实机验收
+        id: run
+        env:
+          MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
+          MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
+          MC_HUB_CACHE_PUSH: 'false'
+          PROJECT_DIR: project/${{ inputs.project-path }}
+          GRADLE_TASK: ${{ inputs.gradle-task }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          SCENARIO_PROP_PREFIX: ${{ inputs.scenario-prop-prefix }}
+          ONE_CLIENT_PER_SCENARIO: ${{ inputs.one-client-per-scenario }}
+          WORLD: ${{ inputs.world }}
+          GUI_SCALE: ${{ inputs.gui-scale }}
+          PROPS: ${{ inputs.props }}
+          GRADLE_JVMARGS: ${{ inputs.gradle-jvmargs }}
+          EXTRA_ARGS: ${{ inputs.extra-args }}
+          SCREEN_SPEC: ${{ inputs.screen-spec }}
+          TIMEOUT_SECONDS: ${{ inputs.scenario-timeout-seconds }}
+          LP_NUM_THREADS: ${{ inputs.lp-num-threads }}
+          VERIFY_VALIDATION: ${{ inputs.verify-validation }}
+          VALIDATION_DIR: ${{ inputs.validation-path }}
+          SCREENSHOT_DIR: ${{ inputs.screenshot-path }}
+        run: bash .mc-build-hub/tools/ci/run-headless.sh
+
+      - name: 未命中时自动回传原版资产包到 R2（供所有同版本 MC 项目复用）
+        if: >-
+          always() &&
+          inputs.assetspack != 'off' &&
+          (inputs.save-assetspack == 'true' ||
+            (inputs.save-assetspack == 'auto' && steps.assets.outputs.assetspack-hit != 'true'))
+        env:
+          MC_HUB_CACHE_USER: ${{ secrets.MC_HUB_CACHE_USER }}
+          MC_HUB_CACHE_PASS: ${{ secrets.MC_HUB_CACHE_PASS }}
+          PROJECT_DIR: project/${{ inputs.project-path }}
+          ASSETSPACK: ${{ inputs.assetspack }}
+        run: bash .mc-build-hub/tools/ci/warmpack-ci.sh save-assets
+
+      - name: 上传截图、校验 JSON 与客户端日志
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: |
+            project/${{ inputs.project-path }}/${{ inputs.screenshot-path }}/**/*.png
+            project/${{ inputs.project-path }}/${{ inputs.validation-path }}/*.json
+            project/${{ inputs.project-path }}/run/logs/latest.log
+            hub-headless-logs/*.log
+            hub-headless-summary.json
+          retention-days: ${{ inputs.artifact-retention-days }}
+          if-no-files-found: ignore
+
+      - name: 停掉作业内缓存代理
+        if: always()
+        run: bash .mc-build-hub/tools/ci/cache-node.sh stop

@@ -10,25 +10,27 @@
 hub_pick_java_home() {
   local cand="${HUB_JAVA_HOME:-${BENCH_JAVA_HOME:-${SELFTEST_JAVA_HOME:-}}}"
 
-  if [[ -z "$cand" && -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/java" ]]; then
+  if [[ -z "$cand" && -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/java" && -x "${JAVA_HOME}/bin/javac" ]]; then
     cand="$JAVA_HOME"
   fi
 
-  if [[ -z "$cand" ]] && command -v java >/dev/null 2>&1; then
-    cand="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+  if [[ -z "$cand" ]] && command -v javac >/dev/null 2>&1; then
+    local path_jdk
+    path_jdk="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+    [[ -x "$path_jdk/bin/java" && -x "$path_jdk/bin/javac" ]] && cand="$path_jdk"
   fi
 
   if [[ -z "$cand" ]]; then
     local pat d
     for pat in '*21*' '*17*' '*25*' '*'; do
       for d in /usr/lib/jvm/$pat; do
-        if [[ -x "$d/bin/java" ]]; then cand="$d"; break 2; fi
+        if [[ -x "$d/bin/java" && -x "$d/bin/javac" ]]; then cand="$d"; break 2; fi
       done
     done
   fi
 
-  if [[ -z "$cand" || ! -x "$cand/bin/java" ]]; then
-    echo "[java] 找不到可用 JDK：请设置 HUB_JAVA_HOME=/path/to/jdk" >&2
+  if [[ -z "$cand" || ! -x "$cand/bin/java" || ! -x "$cand/bin/javac" ]]; then
+    echo "[java] 找不到带 javac 的可用 JDK：请设置 HUB_JAVA_HOME=/path/to/jdk" >&2
     return 1
   fi
 

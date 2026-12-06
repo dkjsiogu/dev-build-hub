@@ -40,10 +40,13 @@ case "${1:-}" in
       exit 0
     fi
     if healthy; then echo "缓存节点已在运行"; else
+      # 密钥一律走子进程环境变量，不放在命令行参数上（避免 ps 进程列表暴露）
+      S3_ENDPOINT="$MC_HUB_S3_ENDPOINT" \
+      S3_BUCKET="$MC_HUB_S3_BUCKET" \
+      S3_ACCESS_KEY_ID="$MC_HUB_S3_KEY_ID" \
+      S3_SECRET_ACCESS_KEY="$MC_HUB_S3_SECRET" \
+      CACHE_TOKEN="${MC_HUB_CACHE_USER:-hub}:${MC_HUB_CACHE_PASS:-}" \
       node "$HUB_ROOT/tools/local-cache-server.mjs" --port "$PORT" \
-        --s3-endpoint "$MC_HUB_S3_ENDPOINT" --s3-bucket "$MC_HUB_S3_BUCKET" \
-        --s3-key-id "$MC_HUB_S3_KEY_ID" --s3-secret "$MC_HUB_S3_SECRET" \
-        --token "${MC_HUB_CACHE_USER:-hub}:${MC_HUB_CACHE_PASS:-}" \
         >"$LOGFILE" 2>&1 &
       echo $! >"$PIDFILE"
       for _ in $(seq 1 40); do healthy && break; sleep 0.25; done
