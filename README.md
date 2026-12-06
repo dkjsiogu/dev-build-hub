@@ -1,5 +1,7 @@
 # dev-build-hub —— 个人多语言云端算力与 R2 缓存枢纽（MC Java Mod · Rust · C/C++）
 
+> **🤖 AI Agent 请先读 [`AGENTS.md`](AGENTS.md) 与 [`docs/07-agent-guide.md`](docs/07-agent-guide.md)**：本枢纽的公开仓库 `@v1`、Cloudflare R2 桶与预热包均**已配置并在线验证完毕**，请先检查目标消费仓库的 `hub-*.yml` 与 Secrets 后直接调用，**不要重复搭建或要求用户从头配置 R2**。
+
 > **一句话**：让本机 16 GiB 内存专心跑 AI Agent 与轻量增量迭代，把最吃内存/耗时的全量编译、
 > Rust fat-LTO 正式发布、C/C++ 交叉编译与 Minecraft 无头软件 GL 实机验收统统卸载到云端 Runner，
 > **全部三类项目共用同一个免费 Cloudflare R2 桶（免出网费）**，接入项目零源码改动。
@@ -168,6 +170,7 @@ tools/bench.sh all         # 跑完整冷/温基准矩阵，产出 Markdown 表�
 ## 仓库地图
 
 ```
+AGENTS.md                             ★ 给后续 AI Agent 的直用入口（基础设施已就绪，防重复配置）
 gradle/mc-build-hub.init.gradle     ★ 核心接线：强制并行/构建缓存 + 接远程缓存 + 结构性告警
 .github/workflows/
   reusable-build.yml                ★ MC 构建入口（workflow_call，支持 configuration-cache 开关与可选资产包）
@@ -193,6 +196,7 @@ docs/03-r2-setup.md                   R2 + Worker 部署步骤
 docs/04-benchmark.md                  基准方法与结果
 docs/05-onboarding.md                 接入与排错
 docs/06-github-notes.md               ★ GitHub 侧实测限制（私有↔私有调用、默认分支、网络口径）
+docs/07-agent-guide.md                ★ AI Agent 实战手册（三栖触发、拉取产物/截图、避坑清单）
 evidence/                             实测证据（原始报错、失败现场、基准 JSON）
 tests/fixture/                        自检用最小 Gradle 工程
 ```
@@ -204,7 +208,7 @@ tests/fixture/                        自检用最小 Gradle 工程
 | 部分 | 状态 |
 |---|---|
 | init 脚本（并行/构建缓存强制、远程缓存接线、预检、告警） | ✅ 已在真实 NeoForge 工程上验证 |
-| 可复用构建/预热工作流 | ✅ actionlint 通过；已在 GitHub `ubuntu-latest` 上跑通自检（22/0） |
+| 可复用构建/预热工作流 | ✅ 已在本地与 GitHub `ubuntu-latest` 跑通三栖全链路自检（44/0） |
 | R2 缓存后端 | ✅ **已接通真实桶**：协议一致性 13/13；**托管 Runner 实测 281.4s → 28s**（[evidence/04](evidence/04-r2-live.md)） |
 | 自托管缓存节点（无 Cloudflare 也能用） | ✅ 本地 + GitHub 端到端验证（冷写入 → 干净 home 全部命中） |
 | 预热包机制 | ✅ 打包/还原/排除规则验证通过（实测 1.4G / 22s 打包） |

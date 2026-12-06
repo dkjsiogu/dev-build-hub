@@ -7,7 +7,7 @@
 不改 `build.gradle`、不改 `settings.gradle`、不改 `gradle.properties`。
 
 ```bash
-# 在 mc-build-service 目录下，指向你要接入的 mod 仓库
+# 在 dev-build-hub 目录下，指向你要接入的 mod 仓库
 tools/onboard.sh --dir /path/to/your-mod-repo                  # 构建 + 定时预热
 tools/onboard.sh --dir /path/to/your-mod-repo --with-headless  # 顺带接入云端无头实机验收
 ```
