@@ -75,6 +75,50 @@ for f in "$ROOT"/.github/workflows/*.yml "$ROOT"/examples/consumer/.github/workf
 done
 [[ $yaml_fail -eq 0 ]] && ok "workflow YAML 全部可解析（含 headless 与消费者模板）"
 assert "cache-node.sh 密钥走环境变量而非命令行参数" bash -c "! grep -qE -- '--s3-secret|--token' '$ROOT/tools/ci/cache-node.sh'"
+assert "所有工作流第三方 Action 均锁定 40 位 Commit SHA" python3 - "$ROOT" <<'PY'
+import glob, re, sys
+root = sys.argv[1]
+files = sorted(glob.glob(f"{root}/.github/workflows/*.yml") + glob.glob(f"{root}/examples/consumer-private-hub/.github/workflows/*.yml"))
+bad = []
+for f in files:
+    for i, line in enumerate(open(f, encoding="utf-8"), 1):
+        m = re.match(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", line)
+        if not m:
+            continue
+        ref = m.group(1).strip("'\"")
+        if ref.startswith("./"):
+            continue
+        if not re.search(r"@[0-9a-f]{40}$", ref):
+            bad.append(f"{f}:{i}: {ref}")
+if bad:
+    print("\n".join(bad), file=sys.stderr)
+    sys.exit(1)
+PY
+assert "所有工作流 run: 块零 \${{ ... }} 直接拼接（全部走 env:）" python3 - "$ROOT" <<'PY'
+import glob, re, sys
+root = sys.argv[1]
+files = sorted(glob.glob(f"{root}/.github/workflows/*.yml") + glob.glob(f"{root}/examples/*/.github/workflows/*.yml"))
+bad = []
+for f in files:
+    lines = open(f, encoding="utf-8").read().splitlines()
+    in_run, run_indent = False, 0
+    for i, line in enumerate(lines, 1):
+        s = line.lstrip()
+        ind = len(line) - len(s)
+        if re.match(r"^(?:-\s*)?run:\s*", s):
+            in_run, run_indent = True, ind
+            if "${{" in s:
+                bad.append(f"{f}:{i}: {s}")
+            continue
+        if in_run:
+            if s and ind <= run_indent:
+                in_run = False
+            elif "${{" in line:
+                bad.append(f"{f}:{i}: {s}")
+if bad:
+    print("\n".join(bad), file=sys.stderr)
+    sys.exit(1)
+PY
 
 # ---------------------------------------------------------------- ② 缓存节点协议
 sec "② 缓存节点一致性（含鉴权）"
@@ -269,6 +313,9 @@ EOF
     && ok "Rust sccache 跨干净 target 真实命中（hits=$(node -e 'console.log(require(process.argv[1]).cacheHits)' "$TMP/rust-r2-stats.json")）" \
     || bad "Rust sccache 未命中（$(cat "$TMP/rust-r2-stats.json" 2>/dev/null)）"
   assert_log "Rust Step Summary 表格生成" "$TMP/rust-summary.md" 'dev-build-hub · Rust 构建报告'
+  if command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+    assert_log "Rust Linux 原生自动启用 lld 链接器" "$TMP/rust-r1.out" 'lld 链接器\s*:\s*enabled \(ld\.lld\)'
+  fi
   assert "onboard.sh --dry-run 自动识别 Rust 项目" bash -c "bash '$ROOT/tools/onboard.sh' --dir '$RUST_PROJ' --no-secrets --dry-run | grep -q 'hub-rust.yml'"
 else
   echo "  · 跳过 Rust 闭环（本机未装 cargo 或 sccache）"
@@ -312,6 +359,9 @@ EOF
     && ok "C++ sccache 跨干净 build 真实命中（hits=$(node -e 'console.log(require(process.argv[1]).cacheHits)' "$TMP/cpp-r2-stats.json")）" \
     || bad "C++ sccache 未命中（$(cat "$TMP/cpp-r2-stats.json" 2>/dev/null)）"
   assert_log "C++ Step Summary 表格生成" "$TMP/cpp-summary.md" 'dev-build-hub · C/C\+\+ 构建报告'
+  if command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+    assert_log "C++ Linux 原生自动启用 lld 链接器" "$TMP/cpp-r1.out" 'lld 链接器\s*:\s*enabled \(ld\.lld\)'
+  fi
   assert "onboard.sh --dry-run 自动识别 C++ 项目" bash -c "bash '$ROOT/tools/onboard.sh' --dir '$CPP_PROJ' --no-secrets --dry-run | grep -q 'hub-cpp.yml'"
 else
   echo "  · 跳过 C++ 闭环（本机未装 cmake / ninja / g++ / sccache）"

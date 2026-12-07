@@ -2,7 +2,7 @@
 
 **结论：能，但兑现它的不是"远程构建缓存"，而是"跨仓库预热包"。**
 
-在 `Arsenal_Graft`（NeoForge 1.21.1 / moddev 2.0.120 / Gradle 9.2.0 / JDK 21，`assemble`）上实测：
+在真实大型 NeoForge 模组（NeoForge 1.21.1 / moddev 2.0.120 / Gradle 9.2.0 / JDK 21，`assemble`）上实测：
 
 | 场景 | 墙钟 | 启动 | Settings | 配置 | 执行 | 配置缓存 | 任务 执行/命中 | 远程缓存 命中/写入 |
 |---|---|---|---|---|---|---|---|---|

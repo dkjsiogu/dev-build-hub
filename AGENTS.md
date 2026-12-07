@@ -18,7 +18,7 @@
 4. **新旧 Secret 命名完全兼容**：
    - 所有 5 个可复用工作流均同时接受 `HUB_S3_*` 与历史命名 `MC_HUB_S3_*`。
    - **不要**要求用户把已配好 `MC_HUB_*` 的老仓库重命名为 `HUB_*`。
-5. **三栖端到端自检已全绿**：MC Java Mod（构建 + 预热 + 无头实机判据）、Rust（`sccache` + fat-LTO）、C/C++（CMake + Ninja + CTest + `sccache`）已在本地与 `ubuntu-latest` 云端自检 **44/44 全绿**。
+5. **三栖端到端自检与安全门禁已全绿**：MC Java Mod（构建 + 预热 + 无头实机判据）、Rust（`sccache` + `lld` + fat-LTO）、C/C++（CMake + Ninja + CTest + `sccache` + `lld`），外加第三方 Action 40 位 Commit SHA 锁定与 `run:` 零 `${{ ... }}` 拼接门禁，已在本地与 `ubuntu-latest` 云端自检 **48/48 全绿**。
 
 ---
 
@@ -56,6 +56,6 @@ gh secret list --repo <owner>/<repo>
 ## 4. 修改本仓库时的硬约束
 
 1. **公开仓库防泄露红线**：`dkjsiogu/dev-build-hub` 是公开仓库，**严禁**提交 `.env*`、R2 Key/Secret、Cloudflare Account ID、PAT、以及任何私有消费仓库的日志或截图。
-2. **改完必跑自检**：修改任何脚本或 workflow 后，必须执行 `bash tools/selftest.sh` 并确认全绿（0 失败）再提交。
+2. **改完必跑自检**：修改任何脚本或 workflow 后，必须执行 `bash tools/selftest.sh` 并确认全绿（0 失败；含第三方 Action SHA 锁定与 `run:` 零拼接静态检查）再提交。
 3. **生效到消费仓库需挪 `@v1` 标签**：所有消费方默认锁定 `@v1`，推送 `main` 后需同步更新带注释标签 `v1`（`git tag -af v1 -m "..." && git push origin refs/tags/v1 --force`）才能立即对消费方生效。
 4. **本地与云端分工**：轻量增量检查/小单测走本机隔离环境（`devbox`）；吃内存/吃 CPU 的全量构建、fat-LTO 链接、无头实机软件 GL 棚拍一律优先卸载到云端 Runner。

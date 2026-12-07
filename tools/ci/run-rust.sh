@@ -6,6 +6,7 @@
 #   CARGO_COMMANDS     多行命令（默认 cargo test --workspace），每行顺序执行
 #   RUST_TARGET        可选交叉目标（如 x86_64-pc-windows-gnu）
 #   RELEASE_OPTIMIZE   true（默认）= 同步 devbox 发布策略（opt-level=3, fat LTO, codegen-units=1）
+#   USE_LLD            true（默认）= Linux 原生编译自动挂 -fuse-ld=lld（交叉编译自动跳过）
 #   SCCACHE_PREFIX     R2 对象前缀（默认 sccache/rust/）
 #   LOG                日志落盘路径（默认 $PWD/hub-rust.log）
 #   STATS_OUT          汇总 JSON 路径（默认 $PWD/hub-rust-stats.json）
@@ -19,6 +20,7 @@ PROJECT_DIR="${PROJECT_DIR:-project}"
 CARGO_COMMANDS="${CARGO_COMMANDS:-cargo test --workspace}"
 RUST_TARGET="${RUST_TARGET:-}"
 RELEASE_OPTIMIZE="${RELEASE_OPTIMIZE:-true}"
+USE_LLD="${USE_LLD:-true}"
 SCCACHE_PREFIX="${SCCACHE_PREFIX:-sccache/rust/}"
 LOG="${LOG:-$PWD/hub-rust.log}"
 STATS_OUT="${STATS_OUT:-$PWD/hub-rust-stats.json}"
@@ -43,6 +45,22 @@ if [[ "${RELEASE_OPTIMIZE,,}" == "true" ]]; then
   export CARGO_PROFILE_FAST_CODEGEN_UNITS="${CARGO_PROFILE_FAST_CODEGEN_UNITS:-16}"
 fi
 
+HUB_LLD_STATUS="disabled"
+if [[ "${USE_LLD,,}" == "true" ]]; then
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    HUB_LLD_STATUS="skipped (non-Linux)"
+  elif [[ -n "$RUST_TARGET" ]]; then
+    HUB_LLD_STATUS="skipped (cross-target: $RUST_TARGET)"
+  elif [[ "${RUSTFLAGS:-}" == *"-fuse-ld="* || "${RUSTFLAGS:-}" == *"linker="* ]]; then
+    HUB_LLD_STATUS="skipped (custom RUSTFLAGS linker)"
+  elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+    export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld"
+    HUB_LLD_STATUS="enabled (ld.lld)"
+  else
+    HUB_LLD_STATUS="skipped (lld not installed)"
+  fi
+fi
+
 echo "::group::dev-build-hub Rust 构建配置"
 echo "  项目         : $PROJECT_DIR"
 echo "  rustc        : $(rustc --version 2>/dev/null || echo unknown)"
@@ -50,6 +68,7 @@ echo "  cargo        : $(cargo --version 2>/dev/null || echo unknown)"
 echo "  交叉目标     : ${RUST_TARGET:-（宿主默认）}"
 echo "  sccache 模式 : $HUB_SCCACHE_MODE（prefix=$SCCACHE_PREFIX）"
 echo "  满血 release : $RELEASE_OPTIMIZE"
+echo "  lld 链接器   : $HUB_LLD_STATUS"
 echo "::endgroup::"
 
 : >"$LOG"

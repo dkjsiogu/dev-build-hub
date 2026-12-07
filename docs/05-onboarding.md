@@ -15,7 +15,7 @@ tools/onboard.sh --dir /path/to/your-mod-repo --with-headless  # 顺带接入云
 它会做完四件事，并把"你这个项目能不能直接吃现成的预热包"告诉你：
 
 ```
-[onboard] 目标项目：女仆变大
+[onboard] 目标项目：sample-mod-b
   MC             1.21.1
   loader         neoforge 21.1.233
   Gradle         9.2.0
@@ -55,7 +55,7 @@ cp examples/consumer/.github/workflows/warm-cache.yml <你的仓库>/.github/wor
 | Secret | 值 | 用途 |
 |---|---|---|
 | `MC_HUB_S3_ENDPOINT` | `https://<account>.r2.cloudflarestorage.com` | 作业内直连 R2 |
-| `MC_HUB_S3_BUCKET` | `buildcach` | 同上 |
+| `MC_HUB_S3_BUCKET` | `<你的R2桶名>` | 同上 |
 | `MC_HUB_S3_KEY_ID` | R2 Access Key ID | 同上 |
 | `MC_HUB_S3_SECRET` | R2 Secret Access Key | 同上 |
 | `MC_HUB_CACHE_USER` | `hub` | 作业内节点的 Basic 校验 |
@@ -80,13 +80,13 @@ gh workflow run 'build (mc-build-hub)'        # 这次就该看到"远程缓存�
 预热包按 **MC / loader / Gradle / JDK** 四要素算指纹；**同指纹 = 共用同一个包**。
 本机实测（可以自己用 `tools/warmpack.sh fingerprint <项目>` 复核）：
 
-| 项目 | 工具链 | 指纹 | R2 里有没有现成的 |
+| 项目（脱敏示例） | 工具链 | 指纹 | R2 里有没有现成的 |
 |---|---|---|---|
-| Arsenal_Graft | 1.21.1 / NeoForge 21.1.233 / Gradle 9.2.0 / JDK 21 | `604055c0ffd4` | ✅ 540 MB |
-| 女仆变大 | 同上 | `604055c0ffd4` | ✅ 同一个包，**接入即温启动** |
-| 万业有日涅磐无枝 | 同上 | `604055c0ffd4` | ✅ 同一个包，**接入即温启动** |
-| deepseekmod | 1.21.1 / NeoForge 21.1.123 / Gradle 8.13 | `853b72698f99` | ❌ 先预热一次 |
-| longinus-mod | 1.20.1 / Forge 47.4.0 / Gradle 8.8 | `64066c97201f` | ❌ 先预热一次 |
+| mod-a（主力 NeoForge） | 1.21.1 / NeoForge 21.1.233 / Gradle 9.2.0 / JDK 21 | `604055c0ffd4` | ✅ 540 MB |
+| mod-b | 同上 | `604055c0ffd4` | ✅ 同一个包，**接入即温启动** |
+| mod-c | 同上 | `604055c0ffd4` | ✅ 同一个包，**接入即温启动** |
+| mod-d | 1.21.1 / NeoForge 21.1.123 / Gradle 8.13 | `853b72698f99` | ❌ 先预热一次 |
+| mod-e | 1.20.1 / Forge 47.4.0 / Gradle 8.8 | `64066c97201f` | ❌ 先预热一次 |
 
 > 指纹**只认影响产物的东西**：`*_version_range`（mod 兼容性声明）、`mod_version` 之类都不参与
 > —— 否则"本可共用"的项目会被硬拆成两个包（这是实测踩过的坑，见 `tools/warmpack.sh` 注释）。
@@ -121,7 +121,7 @@ cp examples/consumer/.github/workflows/headless-shot.yml <你的仓库>/.github/
 # 手动触发云端棚拍并下载截图 Artifact
 gh workflow run 'headless-verify (mc-build-hub)' --repo dkjsiogu/<你的仓库> \
   -f scenarios=coreStudioShot \
-  -f props=$'arsenalgraft.coreStudioTag=cloud1\narsenalgraft.coreStudioRoutes=magic'
+  -f props=$'mymod.coreStudioTag=cloud1\nmymod.coreStudioRoutes=magic'
 ```
 
 ## FAQ

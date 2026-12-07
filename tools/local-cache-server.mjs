@@ -26,7 +26,7 @@
  *   node tools/local-cache-server.mjs --port 8787 --dir /var/cache/mc-build-hub [--token user:pass]
  *   # S3/R2 后端（CI 内直连；键名即对象键）
  *   node tools/local-cache-server.mjs --port 8787 \
- *     --s3-endpoint https://<account>.r2.cloudflarestorage.com --s3-bucket buildcach \
+ *     --s3-endpoint https://<account>.r2.cloudflarestorage.com --s3-bucket <你的R2桶名> \
  *     --s3-key-id <access key id> --s3-secret <secret>
  */
 

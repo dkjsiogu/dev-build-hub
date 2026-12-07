@@ -39,7 +39,7 @@
 | Secret | 值 |
 |---|---|
 | `MC_HUB_S3_ENDPOINT` | `https://<account>.r2.cloudflarestorage.com` |
-| `MC_HUB_S3_BUCKET` | 桶名（本仓库实测：`buildcach`） |
+| `MC_HUB_S3_BUCKET` | R2 桶名（示例：`dev-build-cache`） |
 | `MC_HUB_S3_KEY_ID` | R2 的 Access Key ID |
 | `MC_HUB_S3_SECRET` | R2 的 Secret Access Key |
 | `MC_HUB_CACHE_USER` / `MC_HUB_CACHE_PASS` | 作业内节点的 Basic 校验，随便设一对（两侧要一致） |
@@ -90,7 +90,7 @@ Cloudflare 的 API Token 权限是按资源勾选的，**只勾 R2 是部署不�
 export CLOUDFLARE_ACCOUNT_ID=<你的 account id>        # 就是 R2 endpoint 里那段 <account>.r2.cloudflarestorage.com
 export CLOUDFLARE_API_TOKEN=<有 Workers Scripts:Edit 的 API Token>
 
-npx wrangler r2 bucket create buildcach               # 桶名要与 worker/wrangler.toml 的 bucket_name 一致
+npx wrangler r2 bucket create dev-build-cache         # 桶名要与 worker/wrangler.toml 的 bucket_name 一致
 cd worker && npm install
 printf '%s' 'hub:<32位随机串>' | npx wrangler secret put CACHE_TOKEN
 npx wrangler deploy

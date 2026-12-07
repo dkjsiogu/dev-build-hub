@@ -13,6 +13,7 @@
 #   RUN_CTEST          true（默认）| false
 #   CTEST_ARGS         传给 ctest 的额外参数（默认 --output-on-failure）
 #   CUSTOM_COMMANDS    可选：若非空则直接执行多行自定义命令（仍自动注入 sccache 环境）
+#   USE_LLD            true（默认）= Linux 原生 CMake 自动挂 -fuse-ld=lld（交叉编译自动跳过）
 #   SCCACHE_PREFIX     R2 对象前缀（默认 sccache/cpp/）
 #   LOG                日志落盘路径（默认 $PWD/hub-cpp.log）
 #   STATS_OUT          汇总 JSON 路径（默认 $PWD/hub-cpp-stats.json）
@@ -31,6 +32,7 @@ BUILD_TARGETS="${BUILD_TARGETS:-}"
 RUN_CTEST="${RUN_CTEST:-true}"
 CTEST_ARGS="${CTEST_ARGS:---output-on-failure}"
 CUSTOM_COMMANDS="${CUSTOM_COMMANDS:-}"
+USE_LLD="${USE_LLD:-true}"
 SCCACHE_PREFIX="${SCCACHE_PREFIX:-sccache/cpp/}"
 LOG="${LOG:-$PWD/hub-cpp.log}"
 STATS_OUT="${STATS_OUT:-$PWD/hub-cpp-stats.json}"
@@ -46,12 +48,35 @@ if [[ "$HUB_SCCACHE_MODE" != "disabled" ]]; then
   LAUNCHER_ARGS=("-DCMAKE_C_COMPILER_LAUNCHER=$SCCACHE_BIN" "-DCMAKE_CXX_COMPILER_LAUNCHER=$SCCACHE_BIN")
 fi
 
+LINKER_ARGS=()
+HUB_LLD_STATUS="disabled"
+if [[ "${USE_LLD,,}" == "true" ]]; then
+  cross_hint="${CMAKE_ARGS} ${CC:-} ${CXX:-}"
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    HUB_LLD_STATUS="skipped (non-Linux)"
+  elif [[ "$cross_hint" =~ (CMAKE_TOOLCHAIN_FILE|CMAKE_SYSTEM_NAME|arm-none-eabi|aarch64-|mingw|riscv|xtensa) ]]; then
+    HUB_LLD_STATUS="skipped (cross-compile detected)"
+  elif [[ "$CMAKE_ARGS" == *"-fuse-ld="* ]]; then
+    HUB_LLD_STATUS="skipped (custom linker in CMAKE_ARGS)"
+  elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+    LINKER_ARGS=(
+      "-DCMAKE_EXE_LINKER_FLAGS_INIT=-fuse-ld=lld"
+      "-DCMAKE_SHARED_LINKER_FLAGS_INIT=-fuse-ld=lld"
+      "-DCMAKE_MODULE_LINKER_FLAGS_INIT=-fuse-ld=lld"
+    )
+    HUB_LLD_STATUS="enabled (ld.lld)"
+  else
+    HUB_LLD_STATUS="skipped (lld not installed)"
+  fi
+fi
+
 echo "::group::dev-build-hub C/C++ 构建配置"
 echo "  项目         : $PROJECT_DIR"
 echo "  cmake        : $(cmake --version 2>/dev/null | head -1 || echo unknown)"
 echo "  生成器/类型  : $CMAKE_GENERATOR / $BUILD_TYPE"
 echo "  构建目录     : $BUILD_DIR"
 echo "  sccache 模式 : $HUB_SCCACHE_MODE（prefix=$SCCACHE_PREFIX）"
+echo "  lld 链接器   : $HUB_LLD_STATUS"
 echo "  运行 CTest   : $RUN_CTEST"
 echo "::endgroup::"
 
@@ -71,6 +96,7 @@ if [[ -n "$CUSTOM_COMMANDS" ]]; then
 else
   cfg_args=(-S . -B "$BUILD_DIR" -G "$CMAKE_GENERATOR" "-DCMAKE_BUILD_TYPE=$BUILD_TYPE")
   [[ ${#LAUNCHER_ARGS[@]} -gt 0 ]] && cfg_args+=("${LAUNCHER_ARGS[@]}")
+  [[ ${#LINKER_ARGS[@]} -gt 0 ]] && cfg_args+=("${LINKER_ARGS[@]}")
   if [[ -n "$CMAKE_ARGS" ]]; then
     # shellcheck disable=SC2206
     cfg_args+=($CMAKE_ARGS)

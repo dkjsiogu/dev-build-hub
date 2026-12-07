@@ -28,13 +28,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: 检出被测项目
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: project
           fetch-depth: 1
 
       - name: 检出黑盒子（私有仓库 ⇒ 必须用 PAT）
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: dkjsiogu/dev-build-hub
           ref: v1
@@ -42,14 +42,14 @@ jobs:
           token: ${{ secrets.MC_HUB_TOKEN }}
 
       - name: 安装 JDK
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
 
       # 依赖层缓存：与公开方案的 reusable-build.yml 保持一致
       - name: 配置 Gradle（依赖层缓存）
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-provider: basic
           cache-encryption-key: ${{ secrets.MC_HUB_CC_KEY }}   # 配置缓存跨 Runner 复用的开关
@@ -61,9 +61,10 @@ jobs:
           add-job-summary: always
 
       - name: 解析缓存地址（有现成的就用现成的）
+        env:
+          EXISTING_CACHE_URL: ${{ secrets.MC_HUB_CACHE_URL }}
         run: |
-          url="${{ secrets.MC_HUB_CACHE_URL }}"
-          if [ -n "$url" ]; then echo "MC_HUB_CACHE_URL=$url" >>"$GITHUB_ENV"; fi
+          if [ -n "$EXISTING_CACHE_URL" ]; then echo "MC_HUB_CACHE_URL=$EXISTING_CACHE_URL" >>"$GITHUB_ENV"; fi
 
       - name: 启动 R2 直连代理（无现成地址 + 配了 MC_HUB_S3_* 时生效）
         env:
@@ -100,7 +101,7 @@ jobs:
 
       - name: 上传产物
         if: steps.run.outputs.result == 'SUCCESSFUL'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mod-jar
           path: project/**/build/libs/*.jar

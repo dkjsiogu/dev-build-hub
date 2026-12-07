@@ -38,7 +38,7 @@ gh workflow run 'headless-verify (dev-build-hub)' \
   --repo <owner>/<repo> \
   --ref <当前分支> \
   -f scenarios='coreStudioShot' \
-  -f props='arsenalgraft.coreStudioRoutes=magic' \
+  -f props='mymod.coreStudioRoutes=magic' \
   -f artifact_name='magic-check-1'
 
 # 3) 查最新 Run ID 并等待结束

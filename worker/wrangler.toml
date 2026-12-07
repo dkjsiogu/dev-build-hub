@@ -20,7 +20,7 @@ workers_dev = true
 
 [[r2_buckets]]
 binding = "BUCKET"
-bucket_name = "buildcach"
+bucket_name = "dev-build-cache"
 
 [vars]
 # 单条目上限（字节）：Gradle 默认单条目 ≤ 512MB 才会写远程缓存

@@ -43,6 +43,10 @@ on:
         description: 是否注入与本机 devbox 一致的满血 release 优化策略（opt-level=3, fat LTO, codegen-units=1）
         type: boolean
         default: true
+      use-lld:
+        description: Linux 原生构建自动启用 lld 快速链接器（交叉编译或非 Linux 自动跳过）
+        type: boolean
+        default: true
       sccache-prefix:
         description: R2 对象键前缀（不同架构/工具链会自动包含在 sccache 键里，前缀用于分生态管理过期规则）
         type: string
@@ -111,37 +115,51 @@ jobs:
       cache-hit-rate: ${{ steps.run.outputs.cache-hit-rate }}
     steps:
       - name: 检出项目
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: project
           fetch-depth: 1
 
       - name: 检出 dev-build-hub
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.hub-repository }}
           ref: ${{ inputs.hub-ref }}
           path: .dev-build-hub
           token: ${{ secrets.HUB_TOKEN || secrets.MC_HUB_TOKEN || github.token }}
 
-      - name: 安装系统依赖（可选）
-        if: inputs.apt-packages != ''
+      - name: 安装系统依赖与 lld 链接器（按需）
+        if: runner.os == 'Linux' && (inputs.apt-packages != '' || (inputs.use-lld && inputs.target == ''))
+        env:
+          APT_PACKAGES: ${{ inputs.apt-packages }}
+          USE_LLD: ${{ inputs.use-lld }}
+          RUST_TARGET: ${{ inputs.target }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ${{ inputs.apt-packages }}
+          pkgs=()
+          if [[ "${USE_LLD,,}" == "true" && -z "${RUST_TARGET:-}" ]]; then
+            pkgs+=(lld)
+          fi
+          if [[ -n "${APT_PACKAGES:-}" ]]; then
+            read -r -a extra_pkgs <<< "$APT_PACKAGES"
+            pkgs+=("${extra_pkgs[@]}")
+          fi
+          if [[ ${#pkgs[@]} -gt 0 ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
 
       - name: 配置 Rust 工具链
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ inputs.toolchain }}
           components: ${{ inputs.components }}
           targets: ${{ inputs.target }}
 
       - name: 安装 sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
 
       - name: 配置 Cargo L1 依赖缓存
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: project/${{ inputs.project-path }}
           cache-on-failure: true
@@ -157,23 +175,27 @@ jobs:
           CARGO_COMMANDS: ${{ inputs.cargo-commands }}
           RUST_TARGET: ${{ inputs.target }}
           RELEASE_OPTIMIZE: ${{ inputs.release-optimize }}
+          USE_LLD: ${{ inputs.use-lld }}
           SCCACHE_PREFIX: ${{ inputs.sccache-prefix }}
         run: bash .dev-build-hub/tools/ci/run-rust.sh
 
       - name: 汇总并上传产物（可选）
         if: inputs.upload-artifacts && inputs.artifact-path != '' && steps.run.outputs.result == 'SUCCESSFUL'
+        env:
+          PROJECT_PATH: ${{ inputs.project-path }}
+          ARTIFACT_PATH: ${{ inputs.artifact-path }}
         run: |
           mkdir -p hub-rust-bundle
-          pdir="project/${{ inputs.project-path }}"
+          pdir="project/$PROJECT_PATH"
           while IFS= read -r pat || [[ -n "$pat" ]]; do
             pat="$(printf '%s' "$pat" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
             [[ -z "$pat" ]] && continue
             ( cd "$pdir" && shopt -s globstar nullglob && for f in $pat; do cp -a --parents "$f" "$OLDPWD/hub-rust-bundle/"; done )
-          done <<< "${{ inputs.artifact-path }}"
+          done <<< "$ARTIFACT_PATH"
 
       - name: 上传 Rust 产物
         if: inputs.upload-artifacts && inputs.artifact-path != '' && steps.run.outputs.result == 'SUCCESSFUL'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.artifact-name }}
           path: hub-rust-bundle
@@ -182,7 +204,7 @@ jobs:
 
       - name: 上传构建日志与缓存统计
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.artifact-name }}-log
           path: |

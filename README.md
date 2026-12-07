@@ -63,7 +63,7 @@ tools/onboard.sh --dir /path/to/your-mod --with-headless   # MC 顺带接入云�
 # 1) 配 secret（仓库 Settings → Secrets and variables → Actions）
 #    方案 A（推荐，不需要 Workers 权限）：给 R2 密钥，工作流在作业内起代理直连
 MC_HUB_S3_ENDPOINT  = https://<account>.r2.cloudflarestorage.com
-MC_HUB_S3_BUCKET    = buildcach
+MC_HUB_S3_BUCKET    = <你的R2桶名>
 MC_HUB_S3_KEY_ID    = <R2 Access Key ID>
 MC_HUB_S3_SECRET    = <R2 Secret Access Key>
 MC_HUB_CACHE_USER   = hub
@@ -108,7 +108,7 @@ gh workflow run warm-cache.yml && gh workflow run build.yml
 
 ## 实测数据
 
-`Arsenal_Graft`（NeoForge 1.21.1 / moddev 2.0.120 / Gradle 9.2.0 / JDK 21，任务 `assemble`）：
+大型实测 Mod（NeoForge 1.21.1 / moddev 2.0.120 / Gradle 9.2.0 / JDK 21，任务 `assemble`）：
 
 **A. 本机 16 核 —— 冷/温对比（同一台机器，逐层剥离）**
 
@@ -142,9 +142,7 @@ gh workflow run warm-cache.yml && gh workflow run build.yml
 3. **"配置阶段 30~60 秒"其实是下载**：预热之后配置段实测只要 **0.4~0.7s**。
    所以 Configuration Cache 是好习惯，但在冷 Runner 上不是最大杠杆。
 
-**托管 Runner 上的对照证据**：同一套链路在 GitHub `ubuntu-latest` 上自检 **22 项全过**
-（"冷 home 写入 4 个条目 → 另一个干净 home 4 个任务全部 FROM-CACHE，含 `:compileJava`"），
-见 [run 38296806476](https://github.com/dkjsiogu/mc-build-service/actions/runs/38296806476)。
+**托管 Runner 上的自检证据**：三栖全链路（MC Gradle 远程缓存闭环 + 预热/原版资产分包 + 无头判据 + Rust/C++ `sccache` 与 `lld` 闭环 + 第三方 Action SHA 锁定与 `run:` 零拼接门禁）在本地与 GitHub `ubuntu-latest` 均已通过 **48 项全绿（48/0）**（早期的单语言 MC 初版自检记录为 [run 38296806476](https://github.com/dkjsiogu/dev-build-hub/actions/runs/38296806476)，最新三栖自检请看本仓库 Actions 的 `selftest` 工作流）。
 
 原始 JSON：[`evidence/bench-results.json`](evidence/bench-results.json) ｜ 失败现场：[`evidence/02`](evidence/02-cold-start-failure.md)
 
@@ -154,7 +152,7 @@ gh workflow run warm-cache.yml && gh workflow run build.yml
 ## 自检：怎么证明"链路真的通"（而不是看起来通）
 
 ```bash
-tools/selftest.sh          # 19 项断言，含"干净 home 构建 → 远程缓存写入 → 另一个干净 home 必须 FROM-CACHE"
+tools/selftest.sh          # 48 项断言：静态安全门禁（SHA 锁定 / run: 零拼接）+ MC 缓存与分包 + 无头判据 + Rust/C++ sccache 与 lld 闭环
 tools/bench.sh check       # 只做环境自检
 tools/bench.sh all         # 跑完整冷/温基准矩阵，产出 Markdown 表格
 ```
@@ -208,15 +206,15 @@ tests/fixture/                        自检用最小 Gradle 工程
 | 部分 | 状态 |
 |---|---|
 | init 脚本（并行/构建缓存强制、远程缓存接线、预检、告警） | ✅ 已在真实 NeoForge 工程上验证 |
-| 可复用构建/预热工作流 | ✅ 已在本地与 GitHub `ubuntu-latest` 跑通三栖全链路自检（44/0） |
+| 可复用构建/预热工作流 | ✅ 第三方 Action 全锁 40 位 Commit SHA、`run:` 零表达式拼接，本地与云端 `ubuntu-latest` 三栖自检 **48/0** |
 | R2 缓存后端 | ✅ **已接通真实桶**：协议一致性 13/13；**托管 Runner 实测 281.4s → 28s**（[evidence/04](evidence/04-r2-live.md)） |
 | 自托管缓存节点（无 Cloudflare 也能用） | ✅ 本地 + GitHub 端到端验证（冷写入 → 干净 home 全部命中） |
 | 预热包机制 | ✅ 打包/还原/排除规则验证通过（实测 1.4G / 22s 打包） |
 | 冷/温基准 | ✅ 6 场景矩阵完成，数据见上；真·冷启动失败现场见 `evidence/02` |
-| **云端无头实机验收** | ✅ `reusable-headless.yml` + `run-headless.sh` + 独立原版资产包 `assets-mc<版本>.tar.zst`，已在真实 `Arsenal_Graft` 跑通并命中 R2 双包 |
-| **Rust / C++ 云端枢纽** | ✅ `reusable-rust.yml` + `reusable-cpp.yml`（原生 `sccache` 直连同 R2 桶 + fat-LTO release + 嵌入式工具链支持 + 端到端自检） |
+| **云端无头实机验收** | ✅ `reusable-headless.yml` + `run-headless.sh` + 独立原版资产包 `assets-mc<版本>.tar.zst`，已在真实 NeoForge 1.21.1 Mod 上跑通并命中 R2 双包 |
+| **Rust / C++ 云端枢纽** | ✅ `reusable-rust.yml` + `reusable-cpp.yml`（原生 `sccache` 直连同 R2 桶 + Linux 原生自动启用 `lld` 快速链接 + fat-LTO release + 嵌入式工具链支持） |
 | **仓库可见性** | ✅ 已公开（`dkjsiogu/dev-build-hub`）⇒ 消费方 `uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-*.yml@v1` 零凭证直连 |
-| R2 凭证 | ✅ 已接通实测桶 `buildcach`（各消费仓库按 [docs/05-onboarding.md](docs/05-onboarding.md) 配 7 个 secret 即可直连） |
+| R2 凭证 | ✅ 已接通线上 R2 桶（各消费仓库按 [docs/05-onboarding.md](docs/05-onboarding.md) 配好对应 Secrets 即可直连） |
 
 ## 许可
 

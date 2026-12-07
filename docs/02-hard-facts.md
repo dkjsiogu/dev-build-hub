@@ -113,7 +113,7 @@ Caching disabled for task ':processResources' because:
 
 ## F8. 托管 Runner 的"冷"主要冷在三处，且都可分别优化
 
-**证据**：本仓库实测（Arsenal_Graft，NeoForge 1.21.1，Gradle 9.2.0，JDK 21）。冷 `GRADLE_USER_HOME` 下跑 `help`（不做任何实际构建）：
+**证据**：本仓库实测（真实大型模组，NeoForge 1.21.1，Gradle 9.2.0，JDK 21）。冷 `GRADLE_USER_HOME` 下跑 `help`（不做任何实际构建）：
 
 | 阶段（Gradle `--profile` 口径） | 耗时 | 说明 |
 |---|---|---|

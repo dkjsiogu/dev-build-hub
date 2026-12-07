@@ -190,13 +190,13 @@ jobs:
       wall-seconds: ${{ steps.run.outputs.wall-seconds }}
     steps:
       - name: 检出被测项目
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: project
           fetch-depth: 1
 
       - name: 安装 JDK
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: ${{ inputs.java-distribution }}
           java-version: ${{ inputs.java-version }}
@@ -209,7 +209,7 @@ jobs:
             libxrandr2 libxcursor1 libxinerama1 libxi6 libxxf86vm1 libopenal1 zstd
 
       - name: 配置 Gradle（依赖层缓存）
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-provider: basic
           cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
@@ -220,7 +220,7 @@ jobs:
           add-job-summary: always
 
       - name: 检出黑盒子
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ inputs.hub-repository }}
           ref: ${{ inputs.hub-ref }}
@@ -228,11 +228,12 @@ jobs:
           token: ${{ secrets.MC_HUB_TOKEN || github.token }}
 
       - name: 解析缓存地址
+        env:
+          EXISTING_CACHE_URL: ${{ secrets.MC_HUB_CACHE_URL }}
         run: |
-          url="${{ secrets.MC_HUB_CACHE_URL }}"
-          if [ -n "$url" ]; then
-            echo "MC_HUB_CACHE_URL=$url" >>"$GITHUB_ENV"
-            echo "使用现成缓存地址：$url"
+          if [ -n "$EXISTING_CACHE_URL" ]; then
+            echo "MC_HUB_CACHE_URL=$EXISTING_CACHE_URL" >>"$GITHUB_ENV"
+            echo "使用现成缓存地址：$EXISTING_CACHE_URL"
           else
             echo "未提供现成缓存地址；若配置了 MC_HUB_S3_*，下一步会在作业内起 R2 直连代理"
           fi
@@ -311,18 +312,22 @@ jobs:
 
       - name: 汇总截图、校验 JSON 与客户端日志（规避 upload-artifact 禁止 /./ 路径段）
         if: always()
+        env:
+          PROJECT_PATH: ${{ inputs.project-path }}
+          SCREENSHOT_PATH: ${{ inputs.screenshot-path }}
+          VALIDATION_PATH: ${{ inputs.validation-path }}
         run: |
           mkdir -p hub-headless-bundle/screenshots hub-headless-bundle/validation hub-headless-bundle/logs
-          pdir="project/${{ inputs.project-path }}"
-          cp -a "$pdir/${{ inputs.screenshot-path }}"/. hub-headless-bundle/screenshots/ 2>/dev/null || true
-          cp -a "$pdir/${{ inputs.validation-path }}"/. hub-headless-bundle/validation/ 2>/dev/null || true
+          pdir="project/$PROJECT_PATH"
+          cp -a "$pdir/$SCREENSHOT_PATH"/. hub-headless-bundle/screenshots/ 2>/dev/null || true
+          cp -a "$pdir/$VALIDATION_PATH"/. hub-headless-bundle/validation/ 2>/dev/null || true
           cp -a "$pdir/run/logs/latest.log" hub-headless-bundle/logs/client-latest.log 2>/dev/null || true
           cp -a hub-headless-logs/. hub-headless-bundle/logs/ 2>/dev/null || true
           cp -a hub-headless-summary.json hub-headless-bundle/ 2>/dev/null || true
 
       - name: 上传截图、校验 JSON 与客户端日志
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.artifact-name }}
           path: hub-headless-bundle
