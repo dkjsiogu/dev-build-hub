@@ -13,6 +13,7 @@ hub-headless-*.log
 # 构建产物
 build/
 out/
+target/
 *.class
 
 # Gradle
