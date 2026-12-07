@@ -88,7 +88,6 @@ fi
 REPO_SLUG="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null | sed 's|.*github.com[:/]||; s|\.git$||')"
 PROJECT_NAME="$(basename "$TARGET_DIR")"
 WF_DIR="$TARGET_DIR/.github/workflows"
-mkdir -p "$WF_DIR" 2>/dev/null || true
 GENERATED=()
 
 write_wf() {
@@ -99,6 +98,7 @@ write_wf() {
     echo "  [dry-run] 将写入 $full"
     printf '%s\n' "$content" | head -n 22 | sed 's/^/    /'
   else
+    mkdir -p "$(dirname "$full")"
     printf '%s\n' "$content" >"$full"
     ok "已写入 $rel"
   fi

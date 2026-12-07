@@ -363,6 +363,7 @@ EOF
     assert_log "C++ Linux 原生自动启用 lld 链接器" "$TMP/cpp-r1.out" 'lld 链接器\s*:\s*enabled \(ld\.lld\)'
   fi
   assert "onboard.sh --dry-run 自动识别 C++ 项目" bash -c "bash '$ROOT/tools/onboard.sh' --dir '$CPP_PROJ' --no-secrets --dry-run | grep -q 'hub-cpp.yml'"
+  assert "onboard.sh --dry-run 绝不污染目标仓库（不创建 .github 目录）" bash -c "test ! -e '$CPP_PROJ/.github'"
 else
   echo "  · 跳过 C++ 闭环（本机未装 cmake / ninja / g++ / sccache）"
 fi

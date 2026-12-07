@@ -142,7 +142,7 @@ gh workflow run warm-cache.yml && gh workflow run build.yml
 3. **"配置阶段 30~60 秒"其实是下载**：预热之后配置段实测只要 **0.4~0.7s**。
    所以 Configuration Cache 是好习惯，但在冷 Runner 上不是最大杠杆。
 
-**托管 Runner 上的自检证据**：三栖全链路（MC Gradle 远程缓存闭环 + 预热/原版资产分包 + 无头判据 + Rust/C++ `sccache` 与 `lld` 闭环 + 第三方 Action SHA 锁定与 `run:` 零拼接门禁）在本地与 GitHub `ubuntu-latest` 均已通过 **48 项全绿（48/0）**（早期的单语言 MC 初版自检记录为 [run 38296806476](https://github.com/dkjsiogu/dev-build-hub/actions/runs/38296806476)，最新三栖自检请看本仓库 Actions 的 `selftest` 工作流）。
+**托管 Runner 上的自检证据**：三栖全链路（MC Gradle 远程缓存闭环 + 预热/原版资产分包 + 无头判据 + Rust/C++ `sccache` 与 `lld` 闭环 + `onboard.sh --dry-run` 零污染 + 第三方 Action SHA 锁定与 `run:` 零拼接门禁）在本地与 GitHub `ubuntu-latest` 均已通过 **49 项全绿（49/0）**（早期的单语言 MC 初版自检记录为 [run 38296806476](https://github.com/dkjsiogu/dev-build-hub/actions/runs/38296806476)，最新三栖自检请看本仓库 Actions 的 `selftest` 工作流）。
 
 原始 JSON：[`evidence/bench-results.json`](evidence/bench-results.json) ｜ 失败现场：[`evidence/02`](evidence/02-cold-start-failure.md)
 
@@ -152,7 +152,7 @@ gh workflow run warm-cache.yml && gh workflow run build.yml
 ## 自检：怎么证明"链路真的通"（而不是看起来通）
 
 ```bash
-tools/selftest.sh          # 48 项断言：静态安全门禁（SHA 锁定 / run: 零拼接）+ MC 缓存与分包 + 无头判据 + Rust/C++ sccache 与 lld 闭环
+tools/selftest.sh          # 49 项断言：静态安全门禁（SHA 锁定 / run: 零拼接）+ MC 缓存与分包 + 无头判据 + Rust/C++ sccache 与 lld + onboard --dry-run 零污染
 tools/bench.sh check       # 只做环境自检
 tools/bench.sh all         # 跑完整冷/温基准矩阵，产出 Markdown 表格
 ```
@@ -206,7 +206,7 @@ tests/fixture/                        自检用最小 Gradle 工程
 | 部分 | 状态 |
 |---|---|
 | init 脚本（并行/构建缓存强制、远程缓存接线、预检、告警） | ✅ 已在真实 NeoForge 工程上验证 |
-| 可复用构建/预热工作流 | ✅ 第三方 Action 全锁 40 位 Commit SHA、`run:` 零表达式拼接，本地与云端 `ubuntu-latest` 三栖自检 **48/0** |
+| 可复用构建/预热工作流 | ✅ 第三方 Action 全锁 40 位 Commit SHA、`run:` 零表达式拼接，本地与云端 `ubuntu-latest` 三栖自检 **49/0** |
 | R2 缓存后端 | ✅ **已接通真实桶**：协议一致性 13/13；**托管 Runner 实测 281.4s → 28s**（[evidence/04](evidence/04-r2-live.md)） |
 | 自托管缓存节点（无 Cloudflare 也能用） | ✅ 本地 + GitHub 端到端验证（冷写入 → 干净 home 全部命中） |
 | 预热包机制 | ✅ 打包/还原/排除规则验证通过（实测 1.4G / 22s 打包） |
