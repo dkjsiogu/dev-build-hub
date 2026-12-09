@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use stratos_core::{
     activity::{ActiveAgentOp, AgentEvent},
+    config,
     model::{
-        HubHealth, OnboardResult, ProjectSnapshot, PullResult, R2UsageReport, RunDetail,
-        RunSummary, StratosConfig,
+        ArtifactBundle, ArtifactTextPreview, HubHealth, OnboardResult, ProjectSnapshot, PullResult,
+        R2UsageReport, RunDetail, RunSummary, StratosConfig,
     },
 };
 
@@ -15,8 +16,19 @@ use stratos_core::{
 pub enum NavSection {
     Monitor,
     Fleet,
+    Artifacts,
     Radar,
     System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactViewTab {
+    Auto,
+    Images,
+    Report,
+    Text,
+    Binaries,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,10 +268,21 @@ pub struct AppState {
     pub log_filter: String,
     pub log_errors_only: bool,
 
-    // Artifacts & MC StudioShot preview
+    // Artifacts vault (live-synced across Agent CLI & GUI) + MC StudioShot preview
+    pub artifact_bundles: Vec<ArtifactBundle>,
+    pub selected_bundle_id: Option<String>,
+    pub artifact_project_filter: Option<PathBuf>,
+    pub artifact_view_tab: ArtifactViewTab,
+    pub artifact_search: String,
+    pub selected_preview_file: Option<PathBuf>,
+    pub text_preview: Option<ArtifactTextPreview>,
+    pub text_preview_loading: bool,
+    pub text_preview_error: Option<String>,
+    pub text_preview_filter: String,
     pub pulled_by_project: HashMap<PathBuf, PullResult>,
     pub pull_busy: bool,
     pub images: ImageCache,
+    pub thumbs: ImageCache,
     pub lightbox: Option<LightboxState>,
 
     // Live ops queue (GUI-dispatched) + External Agent CLI live telemetry!
@@ -312,9 +335,20 @@ impl AppState {
             latest_run_details: HashMap::new(),
             log_filter: String::new(),
             log_errors_only: false,
+            artifact_bundles: Vec::new(),
+            selected_bundle_id: None,
+            artifact_project_filter: None,
+            artifact_view_tab: ArtifactViewTab::Auto,
+            artifact_search: String::new(),
+            selected_preview_file: None,
+            text_preview: None,
+            text_preview_loading: false,
+            text_preview_error: None,
+            text_preview_filter: String::new(),
             pulled_by_project: HashMap::new(),
             pull_busy: false,
-            images: ImageCache::new(36),
+            images: ImageCache::new(12),
+            thumbs: ImageCache::new(64),
             lightbox: None,
             live_ops: Vec::new(),
             agent_active_ops: Vec::new(),
@@ -362,5 +396,43 @@ impl AppState {
                 self.form.sync_from_project(&snap);
             }
         }
+    }
+
+    pub fn bundles_for_project(&self, project_path: &Path) -> Vec<&ArtifactBundle> {
+        self.artifact_bundles
+            .iter()
+            .filter(|b| config::same_path(&b.project_path, project_path))
+            .collect()
+    }
+
+    pub fn latest_bundle_for_project(&self, project_path: &Path) -> Option<&ArtifactBundle> {
+        self.artifact_bundles
+            .iter()
+            .find(|b| config::same_path(&b.project_path, project_path))
+    }
+
+    pub fn select_artifact_bundle(&mut self, id: String) {
+        let changed = self.selected_bundle_id.as_deref() != Some(id.as_str());
+        self.selected_bundle_id = Some(id);
+        if changed {
+            self.artifact_view_tab = ArtifactViewTab::Auto;
+            self.artifact_search.clear();
+            self.selected_preview_file = None;
+            self.text_preview = None;
+            self.text_preview_loading = false;
+            self.text_preview_error = None;
+            self.text_preview_filter.clear();
+        }
+    }
+
+    pub fn jump_to_project_artifacts(&mut self, project_path: PathBuf) {
+        self.artifact_project_filter = Some(project_path.clone());
+        if let Some(bundle_id) = self
+            .latest_bundle_for_project(&project_path)
+            .map(|b| b.id.clone())
+        {
+            self.select_artifact_bundle(bundle_id);
+        }
+        self.nav = NavSection::Artifacts;
     }
 }

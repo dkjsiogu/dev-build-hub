@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use stratos_core::{
     activity::{self, ActiveAgentOp, AgentEvent},
-    config,
+    artifacts, config,
     model::{
-        DispatchRequest, DispatchResult, HeadlessRequest, HubHealth, OnboardRequest, OnboardResult,
-        ProjectSnapshot, PullResult, R2UsageReport, RunDetail, StratosConfig,
+        ArtifactBundle, ArtifactTextPreview, DispatchRequest, DispatchResult, HeadlessRequest,
+        HubHealth, OnboardRequest, OnboardResult, ProjectSnapshot, PullResult, R2UsageReport,
+        RunDetail, StratosConfig,
     },
     StratosEngine,
 };
@@ -53,7 +54,16 @@ pub enum WorkerCmd {
         run_id: Option<u64>,
         artifact: Option<String>,
     },
-    DecodeImage(PathBuf),
+    RefreshArtifacts,
+    PruneArtifacts,
+    LoadTextPreview {
+        path: PathBuf,
+        max_bytes: usize,
+    },
+    DecodeImage {
+        path: PathBuf,
+        thumb: bool,
+    },
     SetHubRoot(PathBuf),
     SaveTheme(String),
 }
@@ -102,8 +112,15 @@ pub enum WorkerEvent {
         project_path: PathBuf,
         result: Box<Result<PullResult, String>>,
     },
+    ArtifactsIndexUpdated(Vec<ArtifactBundle>),
+    ArtifactsPruned(usize),
+    TextPreviewLoaded {
+        path: PathBuf,
+        result: Box<Result<ArtifactTextPreview, String>>,
+    },
     ImageDecoded {
         path: PathBuf,
+        thumb: bool,
         result: Result<ColorImage, String>,
     },
     ErrorToast(String),
@@ -144,20 +161,24 @@ impl WorkerBridge {
                             let ops_p = activity::ops_path().ok();
                             let ev_p = activity::events_path().ok();
                             let cfg_p = config::config_path().ok();
+                            let art_p = artifacts::index_path().ok();
 
                             let mut last_ops_m = ops_p.as_deref().and_then(file_mtime);
                             let mut last_ev_m = ev_p.as_deref().and_then(file_mtime);
                             let mut last_cfg_m = cfg_p.as_deref().and_then(file_mtime);
+                            let mut last_art_m = art_p.as_deref().and_then(file_mtime);
                             let mut tick_count: u64 = 0;
 
                             // Initial immediate emission so secondary monitor populates on frame 1
                             let init_ops = activity::read_active_ops();
                             let init_ev = activity::read_recent_events(80);
+                            let init_art = artifacts::list_bundles(None);
                             let mut last_ev_id = init_ev.first().map(|e| e.id.clone());
                             let _ = tx_watch.send(WorkerEvent::AgentActivityUpdated {
                                 active_ops: init_ops,
                                 events: init_ev,
                             });
+                            let _ = tx_watch.send(WorkerEvent::ArtifactsIndexUpdated(init_art));
                             ctx_watch.request_repaint();
 
                             let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -168,9 +189,18 @@ impl WorkerBridge {
                                 let cur_ops_m = ops_p.as_deref().and_then(file_mtime);
                                 let cur_ev_m = ev_p.as_deref().and_then(file_mtime);
                                 let cur_cfg_m = cfg_p.as_deref().and_then(file_mtime);
+                                let cur_art_m = art_p.as_deref().and_then(file_mtime);
 
                                 let activity_changed = cur_ops_m != last_ops_m || cur_ev_m != last_ev_m;
                                 let config_changed = cur_cfg_m != last_cfg_m;
+                                let artifacts_changed = cur_art_m != last_art_m;
+
+                                if artifacts_changed {
+                                    last_art_m = cur_art_m;
+                                    let bundles = artifacts::list_bundles(None);
+                                    let _ = tx_watch.send(WorkerEvent::ArtifactsIndexUpdated(bundles));
+                                    ctx_watch.request_repaint();
+                                }
 
                                 if activity_changed {
                                     last_ops_m = cur_ops_m;
@@ -501,16 +531,10 @@ impl WorkerBridge {
                                 let tx = events_tx.clone();
                                 let c = ctx.clone();
                                 let dir = request.dir.clone();
-                                // Default auto-pull into XDG cache so screenshots open immediately!
+                                // Default auto-pull into canonical Stratos artifact vault so screenshots & reports are immediately indexed
                                 if request.pull_dir.is_none() {
-                                    if let Ok(cache) = config::cache_dir() {
-                                        let ts = chrono::Utc::now().timestamp();
-                                        let name = dir
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("mc");
-                                        request.pull_dir =
-                                            Some(cache.join("artifacts").join(format!("{name}-{ts}")));
+                                    if let Ok(vault_dir) = e.default_pull_dir(&dir, 0) {
+                                        request.pull_dir = Some(vault_dir);
                                     }
                                 }
                                 tokio::spawn(async move {
@@ -531,6 +555,9 @@ impl WorkerBridge {
                                         project_path: dir.clone(),
                                         result: Box::new(res),
                                     });
+                                    let _ = tx.send(WorkerEvent::ArtifactsIndexUpdated(
+                                        artifacts::list_bundles(None),
+                                    ));
                                     c.request_repaint();
                                     if let Ok(snap) = e.inspect_project(&dir, true).await {
                                         spawn_latest_run_telemetry(&e, &snap, &tx, &c);
@@ -565,32 +592,89 @@ impl WorkerBridge {
                                 let tx = events_tx.clone();
                                 let c = ctx.clone();
                                 tokio::spawn(async move {
-                                    let cache = config::cache_dir().unwrap_or_else(|_| PathBuf::from("/tmp/stratos-artifacts"));
-                                    let name = dir
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("artifacts");
-                                    let suffix = run_id
-                                        .map(|id| format!("run-{id}"))
-                                        .unwrap_or_else(|| format!("latest-{}", chrono::Utc::now().timestamp()));
-                                    let out_dir = cache.join("artifacts").join(format!("{name}-{suffix}"));
-                                    let res = e
-                                        .pull_artifacts(&dir, run_id, artifact.as_deref(), &out_dir)
-                                        .await
-                                        .map_err(|err| format!("{err:#}"));
+                                    let resolved_id = match run_id {
+                                        Some(id) => Ok(id),
+                                        None => e.latest_run_id(&dir, true).await,
+                                    };
+                                    let res = match resolved_id {
+                                        Ok(id) => {
+                                            let out_dir = e
+                                                .default_pull_dir(&dir, id)
+                                                .unwrap_or_else(|_| {
+                                                    PathBuf::from("/tmp/stratos-artifacts")
+                                                        .join(format!("run-{id}"))
+                                                });
+                                            e.pull_artifacts(&dir, Some(id), artifact.as_deref(), &out_dir)
+                                                .await
+                                                .map_err(|err| format!("{err:#}"))
+                                        }
+                                        Err(err) => Err(format!("{err:#}")),
+                                    };
                                     let _ = tx.send(WorkerEvent::ArtifactsPulled {
                                         project_path: dir,
+                                        result: Box::new(res),
+                                    });
+                                    let _ = tx.send(WorkerEvent::ArtifactsIndexUpdated(
+                                        artifacts::list_bundles(None),
+                                    ));
+                                    c.request_repaint();
+                                });
+                            }
+                            WorkerCmd::RefreshArtifacts => {
+                                let tx = events_tx.clone();
+                                let c = ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let bundles = artifacts::list_bundles(None);
+                                    let _ = tx.send(WorkerEvent::ArtifactsIndexUpdated(bundles));
+                                    c.request_repaint();
+                                });
+                            }
+                            WorkerCmd::PruneArtifacts => {
+                                let e = engine.clone();
+                                let tx = events_tx.clone();
+                                let c = ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    match e.prune_artifact_bundles() {
+                                        Ok(removed) => {
+                                            let _ = tx.send(WorkerEvent::ArtifactsPruned(removed));
+                                            let _ = tx.send(WorkerEvent::ArtifactsIndexUpdated(
+                                                artifacts::list_bundles(None),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(WorkerEvent::ErrorToast(format!(
+                                                "清理索引失败: {err:#}"
+                                            )));
+                                        }
+                                    }
+                                    c.request_repaint();
+                                });
+                            }
+                            WorkerCmd::LoadTextPreview { path, max_bytes } => {
+                                let e = engine.clone();
+                                let tx = events_tx.clone();
+                                let c = ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = e
+                                        .read_artifact_preview(&path, max_bytes)
+                                        .map_err(|err| format!("{err:#}"));
+                                    let _ = tx.send(WorkerEvent::TextPreviewLoaded {
+                                        path,
                                         result: Box::new(res),
                                     });
                                     c.request_repaint();
                                 });
                             }
-                            WorkerCmd::DecodeImage(path) => {
+                            WorkerCmd::DecodeImage { path, thumb } => {
                                 let tx = events_tx.clone();
                                 let c = ctx.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    let res = decode_image_file(&path);
-                                    let _ = tx.send(WorkerEvent::ImageDecoded { path, result: res });
+                                    let res = decode_image_file(&path, thumb);
+                                    let _ = tx.send(WorkerEvent::ImageDecoded {
+                                        path,
+                                        thumb,
+                                        result: res,
+                                    });
                                     c.request_repaint();
                                 });
                             }
@@ -713,8 +797,11 @@ fn spawn_fleet_hydration(
     });
 }
 
-fn decode_image_file(path: &PathBuf) -> Result<ColorImage, String> {
-    let img = image::open(path).map_err(|e| format!("解码失败: {e}"))?;
+fn decode_image_file(path: &PathBuf, thumb: bool) -> Result<ColorImage, String> {
+    let mut img = image::open(path).map_err(|e| format!("解码失败: {e}"))?;
+    if thumb && (img.width() > 420 || img.height() > 260) {
+        img = img.thumbnail(420, 260);
+    }
     let rgba = img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))

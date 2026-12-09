@@ -254,8 +254,8 @@ impl RunDetail {
             return;
         }
 
-        let is_failure = self.summary.status.is_failure()
-            || self.jobs.iter().any(|job| job.status.is_failure());
+        let is_failure =
+            self.summary.status.is_failure() || self.jobs.iter().any(|job| job.status.is_failure());
         if !is_failure {
             self.log_lines.drain(..total - tail);
             return;
@@ -537,6 +537,114 @@ pub struct PullResult {
     pub headless_report: Option<HeadlessReport>,
     #[serde(default)]
     pub cache_metric: Option<CacheMetric>,
+}
+
+/// Variants are ordered by their priority in a bundle's file list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ArtifactFileKind {
+    Image,
+    ReportJson,
+    ModJar,
+    Firmware,
+    Binary,
+    Archive,
+    Log,
+    Text,
+    #[default]
+    Other,
+}
+
+impl ArtifactFileKind {
+    pub fn is_text_readable(self) -> bool {
+        matches!(self, Self::ReportJson | Self::Log | Self::Text)
+    }
+}
+
+impl fmt::Display for ArtifactFileKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Image => "Image",
+            Self::ReportJson => "JSON report",
+            Self::ModJar => "Mod JAR",
+            Self::Firmware => "Firmware",
+            Self::Binary => "Binary",
+            Self::Archive => "Archive",
+            Self::Log => "Log",
+            Self::Text => "Text",
+            Self::Other => "Other",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactFileEntry {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub name: String,
+    pub kind: ArtifactFileKind,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactBundle {
+    pub id: String,
+    pub project_name: String,
+    pub project_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub run_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_url: Option<String>,
+    pub root_dir: PathBuf,
+    pub exists: bool,
+    pub pulled_at: DateTime<Utc>,
+    pub source: String,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub image_count: usize,
+    pub report_count: usize,
+    pub log_count: usize,
+    pub binary_count: usize,
+    pub files: Vec<ArtifactFileEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headless_report: Option<HeadlessReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_metric: Option<CacheMetric>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactTextPreview {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: ArtifactFileKind,
+    pub content: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub line_count: usize,
+    pub is_pretty_json: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegisterBundleMeta {
+    pub project_path: PathBuf,
+    pub project_name: String,
+    pub repo_slug: Option<String>,
+    pub workflow: Option<String>,
+    pub branch: Option<String>,
+    pub run_id: u64,
+    pub run_url: Option<String>,
+    pub root_dir: PathBuf,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

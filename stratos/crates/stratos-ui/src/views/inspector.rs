@@ -1,7 +1,7 @@
 //! 项目详情画布（雾蓝风格）：无卡片套卡片，用 24px 标题、标签-值行、唯一雾蓝主按钮与 1px 细线呈现。
 
 use crate::actions::UiAction;
-use crate::state::{AppState, InspectorTab, LightboxState};
+use crate::state::{AppState, InspectorTab};
 use crate::theme::{Palette, R, R_CARD};
 use crate::views::ops::{ecosystem_label, run_status_style};
 use crate::widgets::{
@@ -11,7 +11,7 @@ use crate::widgets::{
 };
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
-    Vec2, pos2, vec2,
+    pos2, vec2,
 };
 use stratos_core::model::{
     DispatchRequest, Ecosystem, HeadlessRequest, OnboardRequest, ProjectSnapshot, RepoVisibility,
@@ -733,191 +733,122 @@ fn show_artifacts_tab(
     p: Palette,
     actions: &mut Vec<UiAction>,
 ) {
-    ScrollArea::vertical()
-        .id_salt("fog_artifacts")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let can_pull = !state.pull_busy && !proj.recent_runs.is_empty();
-                if primary_button(
-                    ui,
-                    p,
-                    Some(Icon::Download),
-                    if state.pull_busy { "拉取中…" } else { "拉取最近一次产物" },
-                    can_pull,
-                )
-                .clicked()
-                {
-                    let run_id = state
-                        .selected_run_id
-                        .or_else(|| proj.recent_runs.first().map(|r| r.id));
-                    actions.push(UiAction::PullArtifacts {
-                        dir: proj.path.clone(),
-                        run_id,
-                        artifact: None,
-                    });
-                }
+    ui.horizontal(|ui| {
+        let can_pull = !state.pull_busy && !proj.recent_runs.is_empty();
+        if primary_button(
+            ui,
+            p,
+            Some(Icon::Download),
+            if state.pull_busy { "拉取中…" } else { "拉取最近一次产物" },
+            can_pull,
+        )
+        .clicked()
+        {
+            let run_id = state
+                .selected_run_id
+                .or_else(|| proj.recent_runs.first().map(|r| r.id));
+            actions.push(UiAction::PullArtifacts {
+                dir: proj.path.clone(),
+                run_id,
+                artifact: None,
+            });
+        }
 
-                if let Some(pulled) = state.pulled_by_project.get(&proj.path) {
-                    if secondary_button(ui, p, Some(Icon::Folder), "打开目录", true).clicked() {
-                        open_external(&pulled.out_dir.display().to_string());
+        if secondary_button(ui, p, Some(Icon::Refresh), "刷新产物库", true).clicked() {
+            actions.push(UiAction::RefreshArtifacts);
+        }
+    });
+
+    if let Some(detail) = &state.run_detail {
+        if !detail.artifacts.is_empty() {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                for art in &detail.artifacts {
+                    if secondary_button(
+                        ui,
+                        p,
+                        Some(Icon::Download),
+                        &format!("{} ({})", art.name, fmt_bytes(art.size_bytes)),
+                        !art.expired && !state.pull_busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::PullArtifacts {
+                            dir: proj.path.clone(),
+                            run_id: Some(detail.summary.id),
+                            artifact: Some(art.name.clone()),
+                        });
                     }
                 }
             });
+        }
+    }
 
-            if let Some(detail) = &state.run_detail {
-                if !detail.artifacts.is_empty() {
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for art in &detail.artifacts {
-                            if secondary_button(
-                                ui,
-                                p,
-                                Some(Icon::Download),
-                                &format!("{} ({})", art.name, fmt_bytes(art.size_bytes)),
-                                !art.expired && !state.pull_busy,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::PullArtifacts {
-                                    dir: proj.path.clone(),
-                                    run_id: Some(detail.summary.id),
-                                    artifact: Some(art.name.clone()),
-                                });
-                            }
-                        }
-                    });
+    ui.add_space(12.0);
+    hairline_h(ui, p);
+    ui.add_space(12.0);
+
+    let bundles: Vec<_> = state
+        .bundles_for_project(&proj.path)
+        .into_iter()
+        .cloned()
+        .collect();
+
+    if bundles.is_empty() {
+        ui.label(
+            RichText::new(
+                "尚未拉取此项目的本地产物。点击上方按钮拉取，或由 AI Agent 调用 stratos pull / headless --pull 后会自动同步显示。",
+            )
+            .size(13.0)
+            .color(p.dim),
+        );
+        return;
+    }
+
+    // 若该项目有多次运行产物，顶部展示安静的切换条
+    let current_id = state
+        .selected_bundle_id
+        .as_deref()
+        .filter(|sel| bundles.iter().any(|b| b.id == *sel))
+        .map(str::to_owned)
+        .unwrap_or_else(|| bundles[0].id.clone());
+    if state.selected_bundle_id.as_deref() != Some(current_id.as_str()) {
+        state.select_artifact_bundle(current_id.clone());
+    }
+
+    if bundles.len() > 1 {
+        let mut switch_to: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            for b in &bundles {
+                let active = b.id == current_id;
+                let tag = if b.run_id > 0 {
+                    format!(
+                        "#{} · {}",
+                        b.run_id,
+                        crate::views::artifacts::bundle_compact_badge(b)
+                    )
+                } else {
+                    crate::views::artifacts::bundle_compact_badge(b)
+                };
+                if secondary_button(ui, p, None, &tag, !active).clicked() {
+                    switch_to = Some(b.id.clone());
                 }
             }
-
-            ui.add_space(14.0);
-            hairline_h(ui, p);
-            ui.add_space(14.0);
-
-            let Some(pulled) = state.pulled_by_project.get(&proj.path).cloned() else {
-                ui.label(
-                    RichText::new("点击上方按钮即可拉取构建产物或 MC 无头截图并直接预览。")
-                        .size(13.0)
-                        .color(p.dim),
-                );
-                return;
-            };
-
-            info_row(
-                ui,
-                p,
-                "已拉取产物",
-                &format!("运行 #{} · 共 {} 个文件", pulled.run_id, pulled.files.len()),
-                None,
-            );
-            if let Some(cm) = &pulled.cache_metric {
-                ui.add_space(4.0);
-                info_row(ui, p, "缓存命中", &cm.summary_label, Some(p.ok));
-            }
-
-            if let Some(report) = &pulled.headless_report {
-                ui.add_space(12.0);
-                info_row(
-                    ui,
-                    p,
-                    "MC 无头验收",
-                    if report.overall_pass {
-                        "全部通过"
-                    } else {
-                        "存在未通过场景"
-                    },
-                    Some(if report.overall_pass { p.ok } else { p.danger }),
-                );
-
-                if !report.all_screenshots.is_empty() {
-                    ui.add_space(12.0);
-                    let shots = report.all_screenshots.clone();
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, shot_path) in shots.iter().enumerate() {
-                            let fname = shot_path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("screenshot.png");
-
-                            Frame::NONE
-                                .fill(p.surface)
-                                .stroke(Stroke::new(1.0_f32, p.hairline))
-                                .corner_radius(CornerRadius::same(R_CARD))
-                                .inner_margin(Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.set_width(196.0);
-                                    ui.vertical(|ui| {
-                                        let thumb = Vec2::new(184.0, 106.0);
-                                        if let Some(tex) = state.images.get(shot_path) {
-                                            let img = egui::Image::new((tex.id(), thumb))
-                                                .fit_to_exact_size(thumb)
-                                                .corner_radius(CornerRadius::same(R));
-                                            if ui
-                                                .add(img.sense(Sense::click()))
-                                                .on_hover_text("点击放大查看 / 双图对比")
-                                                .clicked()
-                                            {
-                                                state.lightbox =
-                                                    Some(LightboxState::open(shots.clone(), idx));
-                                            }
-                                        } else {
-                                            if !state.images.is_pending(shot_path)
-                                                && state.images.error_for(shot_path).is_none()
-                                            {
-                                                state.images.mark_pending(shot_path.clone());
-                                                actions.push(UiAction::RequestImage(
-                                                    shot_path.clone(),
-                                                ));
-                                            }
-                                            let (rect, _) =
-                                                ui.allocate_exact_size(thumb, Sense::hover());
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                CornerRadius::same(R),
-                                                p.rail,
-                                            );
-                                            ui.painter().text(
-                                                rect.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                state
-                                                    .images
-                                                    .error_for(shot_path)
-                                                    .unwrap_or("读取截图中…"),
-                                                egui::FontId::proportional(12.0),
-                                                p.dim,
-                                            );
-                                        }
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(fname)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(p.sub),
-                                        );
-                                    });
-                                });
-                        }
-                    });
-                }
-            }
-
-            ui.add_space(12.0);
-            ui.collapsing(
-                RichText::new(format!("全部文件清单（{}）", pulled.files.len()))
-                    .size(12.5)
-                    .color(p.dim),
-                |ui| {
-                    for f in &pulled.files {
-                        let rel = f
-                            .strip_prefix(&pulled.out_dir)
-                            .unwrap_or(f)
-                            .display()
-                            .to_string();
-                        ui.label(RichText::new(rel).monospace().size(11.5).color(p.sub));
-                    }
-                },
-            );
         });
+        ui.add_space(10.0);
+        if let Some(id) = switch_to {
+            state.select_artifact_bundle(id);
+        }
+    }
+
+    if let Some(active) = bundles
+        .iter()
+        .find(|b| Some(b.id.as_str()) == state.selected_bundle_id.as_deref())
+        .or_else(|| bundles.first())
+    {
+        crate::views::artifacts::show_bundle_reader(ui, state, active, p, actions);
+    }
 }
 
 /// 全屏高清缩放 / 拖拽 / 双图对比审图灯箱。

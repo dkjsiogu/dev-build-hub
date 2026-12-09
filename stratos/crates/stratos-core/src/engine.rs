@@ -1,16 +1,19 @@
 //! Coordinates local inspection, R2 telemetry, and explicit remote Actions operations.
 
 use crate::{
-    config, detect, github,
+    activity, artifacts, config, detect, github,
     model::{
-        DispatchRequest, DispatchResult, Ecosystem, HeadlessRequest, HubHealth, OnboardRequest,
-        OnboardResult, ProjectSnapshot, PullResult, R2UsageReport, RunDetail, RunStatus,
-        RunSummary, SecretState, SecretStatus, StratosConfig, WorkflowKind,
+        ArtifactBundle, ArtifactTextPreview, DispatchRequest, DispatchResult, Ecosystem,
+        HeadlessRequest, HubHealth, OnboardRequest, OnboardResult, ProjectSnapshot, PullResult,
+        R2UsageReport, RegisterBundleMeta, RunDetail, RunStatus, RunSummary, SecretState,
+        SecretStatus, StratosConfig, WorkflowKind,
     },
     onboard,
     process::{capture, COMMAND_TIMEOUT, OUTPUT_LIMIT},
     r2,
-    secrets::{inspect_env_health, load_env_file, sanitize_env, EnvValues, R2Credentials},
+    secrets::{
+        inspect_env_health, load_env_file, redaction_values, sanitize_env, EnvValues, R2Credentials,
+    },
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -51,6 +54,7 @@ pub struct StratosEngine {
     io_slots: Arc<Semaphore>,
     r2_refresh: Arc<Mutex<()>>,
     telemetry_cache_lock: Arc<Mutex<()>>,
+    artifact_source: &'static str,
 }
 
 impl StratosEngine {
@@ -63,11 +67,18 @@ impl StratosEngine {
             io_slots: Arc::new(Semaphore::new(6)),
             r2_refresh: Arc::new(Mutex::new(())),
             telemetry_cache_lock: Arc::new(Mutex::new(())),
+            artifact_source: "ui",
         })
     }
 
     pub fn load() -> Result<Self> {
         Self::new(config::load_config()?)
+    }
+
+    /// Label downloads initiated by the command-line client.
+    pub fn with_cli_artifact_source(mut self) -> Self {
+        self.artifact_source = "cli";
+        self
     }
 
     fn env_path(&self) -> Option<PathBuf> {
@@ -345,7 +356,11 @@ impl StratosEngine {
         {
             return Err(invalid("Invalid workflow or branch name"));
         }
-        let values = self.env_values().unwrap_or_default();
+        let values = redaction_values(
+            [snapshot.path.as_path()]
+                .into_iter()
+                .chain(self.hub_root.as_deref()),
+        );
         let mut inputs = request.inputs;
         if request.release {
             if let Some((_, value)) = inputs.iter_mut().find(|(key, _)| key == "release") {
@@ -422,9 +437,20 @@ impl StratosEngine {
                 result.cache_metric = github::run_cache_metric(&slug, run_id, &final_detail.jobs).await;
             }
             if let Some(out_dir) = &request.pull_dir {
-                match github::download_artifacts(&slug, run_id, artifact, out_dir).await {
+                let meta = RegisterBundleMeta {
+                    project_path: snapshot.path.clone(),
+                    project_name: snapshot.name.clone(),
+                    repo_slug: Some(slug.clone()),
+                    workflow: Some(workflow.clone()),
+                    branch: Some(branch.clone()),
+                    run_id,
+                    run_url: result.run_url.clone(),
+                    root_dir: out_dir.clone(),
+                    source: self.artifact_source.into(),
+                };
+                match self.pull_and_register(&slug, artifact, meta).await {
                     Ok(pulled) => attach_pull(&mut result, pulled),
-                    Err(error) => result.warnings.push(format!("Artifact download failed: {error:#}")),
+                    Err(error) => result.warnings.push(format!("Artifact pull failed: {error:#}")),
                 }
             }
             Ok(result)
@@ -432,9 +458,6 @@ impl StratosEngine {
         work.map(|mut result: DispatchResult| {
             for warning in &mut result.warnings {
                 *warning = sanitize_env(warning, &values);
-            }
-            if let Some(pulled) = &mut result.pulled {
-                scrub_pull(pulled, &values);
             }
             result
         })
@@ -526,27 +549,108 @@ impl StratosEngine {
         artifact: Option<&str>,
         out_dir: &Path,
     ) -> Result<PullResult> {
-        let slug = self.repo_slug(dir).await?;
-        let values = self.env_values().unwrap_or_default();
+        let project_path = artifact_project_root(dir)?;
+        let slug = self.repo_slug(&project_path).await?;
+        let values = redaction_values(
+            [project_path.as_path(), out_dir]
+                .into_iter()
+                .chain(self.hub_root.as_deref()),
+        );
         let pull = async {
-            let run_id = match run_id {
-                Some(id) => id,
+            let (run_id, summary) = match run_id {
+                Some(id) => (id, github::run_summary(&slug, id).await.ok()),
                 None => {
-                    github::list_filtered_runs(&slug, 1, &["--status", "completed"])
+                    let run = github::list_filtered_runs(&slug, 1, &["--status", "completed"])
                         .await?
-                        .first()
-                        .context("No completed GitHub runs found")?
-                        .id
+                        .into_iter()
+                        .next()
+                        .context("No completed GitHub runs found")?;
+                    (run.id, Some(run))
                 }
             };
-            github::download_artifacts(&slug, run_id, artifact, out_dir).await
+            let summary = summary.unwrap_or_default();
+            let meta = RegisterBundleMeta {
+                project_path,
+                repo_slug: Some(slug.clone()),
+                workflow: Some(summary.workflow_name).filter(|name| !name.is_empty()),
+                branch: Some(summary.branch).filter(|branch| !branch.is_empty()),
+                run_id,
+                run_url: Some(format!("https://github.com/{slug}/actions/runs/{run_id}")),
+                root_dir: out_dir.to_path_buf(),
+                source: self.artifact_source.into(),
+                ..RegisterBundleMeta::default()
+            };
+            self.pull_and_register(&slug, artifact, meta).await
         }
         .await;
-        pull.map(|mut result| {
-            scrub_pull(&mut result, &values);
-            result
+        pull.map_err(|error| Self::clean_error(error, &values))
+    }
+
+    async fn pull_and_register(
+        &self,
+        slug: &str,
+        artifact: Option<&str>,
+        meta: RegisterBundleMeta,
+    ) -> Result<PullResult> {
+        github::download_artifacts_to(slug, meta.run_id, artifact, &meta.root_dir).await?;
+        let hub = self.hub_root.clone();
+        let bundle =
+            tokio::task::spawn_blocking(move || artifacts::register_with_hub(meta, hub.as_deref()))
+                .await?
+                .context("Downloaded artifacts could not be indexed")?;
+        let mut files: Vec<_> = bundle.files.into_iter().map(|file| file.path).collect();
+        files.sort_unstable();
+        Ok(PullResult {
+            run_id: bundle.run_id,
+            out_dir: bundle.root_dir,
+            files,
+            headless_report: bundle.headless_report,
+            cache_metric: bundle.cache_metric,
         })
-        .map_err(|error| Self::clean_error(error, &values))
+    }
+
+    pub fn default_pull_dir(&self, dir: &Path, run_id: u64) -> Result<PathBuf> {
+        artifacts::vault_run_dir(&artifact_project_root(dir)?, run_id)
+    }
+
+    pub fn list_artifact_bundles(&self, project_dir: Option<&Path>) -> Vec<ArtifactBundle> {
+        let root = project_dir.map(|dir| {
+            artifact_project_root(dir).unwrap_or_else(|_| detect::find_project_root(dir))
+        });
+        artifacts::list_bundles(root.as_deref())
+    }
+
+    pub fn register_artifact_dir(
+        &self,
+        project_dir: &Path,
+        root_dir: &Path,
+        run_id: Option<u64>,
+        workflow: Option<String>,
+        source: &str,
+    ) -> Result<ArtifactBundle> {
+        artifacts::register_with_hub(
+            RegisterBundleMeta {
+                project_path: artifact_project_root(project_dir)?,
+                root_dir: root_dir.to_path_buf(),
+                run_id: run_id.unwrap_or_default(),
+                workflow,
+                source: source.into(),
+                ..RegisterBundleMeta::default()
+            },
+            self.hub_root.as_deref(),
+        )
+    }
+
+    pub fn read_artifact_preview(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> Result<ArtifactTextPreview> {
+        artifacts::read_preview_with_hub(path, max_bytes, self.hub_root.as_deref())
+    }
+
+    pub fn prune_artifact_bundles(&self) -> Result<usize> {
+        artifacts::prune_missing_bundles()
     }
 
     pub async fn repo_slug(&self, dir: &Path) -> Result<String> {
@@ -668,7 +772,7 @@ impl StratosEngine {
 }
 
 pub fn agent_snippet() -> &'static str {
-    "Inspect: stratos status --dir <repo> --json (use --offline for local-only).\nPreview integration: stratos onboard --dir <repo> --dry-run --json; reuse hub workflows in existing pipelines.\nBuild: stratos run --watch --json; use stratos release for Rust or stratos headless --scenarios <names> for Minecraft.\nCollect: stratos pull --run-id <id> --json or stratos logs --run-id <id> --json; stratos health diagnoses setup."
+    "Inspect: stratos status --dir <repo> --json (use --offline for local-only).\nPreview integration: stratos onboard --dir <repo> --dry-run --json; reuse hub workflows in existing pipelines.\nBuild: stratos run --watch --json; use stratos release for Rust or stratos headless --scenarios <names> for Minecraft.\nCollect: stratos pull [--run-id <id>] --json (auto-indexed for stratos-ui), stratos artifacts list/show/read --json, or stratos logs --run-id <id> --json; stratos health diagnoses setup."
 }
 
 fn select_workflow(snapshot: &ProjectSnapshot, request: &DispatchRequest) -> Result<String> {
@@ -804,15 +908,14 @@ fn scrub_detail(detail: &mut RunDetail, values: &EnvValues) {
     }
 }
 
-fn scrub_pull(pulled: &mut PullResult, values: &EnvValues) {
-    if let Some(report) = &mut pulled.headless_report {
-        for scenario in &mut report.scenarios {
-            scenario.status = sanitize_env(&scenario.status, values);
-            for failure in &mut scenario.failed_checks {
-                *failure = sanitize_env(failure, values);
-            }
-        }
+fn artifact_project_root(dir: &Path) -> Result<PathBuf> {
+    let dir = dir
+        .canonicalize()
+        .context("Could not open the project directory")?;
+    if !dir.is_dir() {
+        return Err(invalid("Expected a project directory"));
     }
+    Ok(activity::project_root(&dir).unwrap_or(dir))
 }
 
 fn attach_pull(result: &mut DispatchResult, pulled: PullResult) {

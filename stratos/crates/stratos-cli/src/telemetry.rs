@@ -1,4 +1,4 @@
-use crate::Action;
+use crate::{Action, ArtifactsAction};
 use chrono::Utc;
 use std::path::Path;
 use stratos_core::{
@@ -27,6 +27,9 @@ impl Invocation {
                 ("headless", Some(remote.project.dir()), true, false)
             }
             Action::Pull { project, .. } => ("pull", Some(project.dir()), false, false),
+            Action::Artifacts {
+                command: ArtifactsAction::Register { project, .. },
+            } => ("artifacts register", Some(project.dir()), false, false),
             Action::Logs { project, .. } => ("logs", Some(project.dir()), false, true),
             Action::R2 { .. } => ("r2", None, false, true),
             _ => {
@@ -93,6 +96,15 @@ impl Invocation {
                 op.branch = remote.ref_branch.clone();
             }
             Action::Pull { run_id, .. } | Action::Logs { run_id, .. } => op.run_id = *run_id,
+            Action::Artifacts {
+                command:
+                    ArtifactsAction::Register {
+                        run_id, workflow, ..
+                    },
+            } => {
+                op.run_id = *run_id;
+                op.workflow = workflow.clone();
+            }
             _ => {}
         }
         if active {

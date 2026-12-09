@@ -10,11 +10,11 @@ use std::{
     process::{Command, ExitCode},
 };
 use stratos_core::{
-    config, detect,
+    activity, config, detect,
     engine::{agent_snippet, EngineError, StratosEngine},
     model::{
-        DispatchRequest, DispatchResult, HeadlessRequest, OnboardRequest, ProjectSnapshot,
-        PullResult, RunDetail, RunStatus,
+        ArtifactBundle, DispatchRequest, DispatchResult, HeadlessRequest, OnboardRequest,
+        ProjectSnapshot, PullResult, RunDetail, RunStatus,
     },
 };
 
@@ -100,6 +100,11 @@ enum Action {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Browse and maintain the local artifact index.
+    Artifacts {
+        #[command(subcommand)]
+        command: ArtifactsAction,
+    },
     /// Show run jobs, steps, artifacts, and the retained log tail.
     Logs {
         #[command(flatten)]
@@ -137,6 +142,48 @@ enum Action {
     },
     /// Print four lines of usage guidance for automation agents.
     AgentSnippet,
+}
+
+#[derive(Subcommand)]
+enum ArtifactsAction {
+    /// List registered artifact bundles.
+    List {
+        #[command(flatten)]
+        project: ProjectArgs,
+        #[arg(long, conflicts_with = "dir")]
+        all: bool,
+    },
+    /// Show the files and metadata for a project's latest or selected run.
+    Show {
+        #[command(flatten)]
+        project: ProjectArgs,
+        #[arg(long)]
+        run_id: Option<u64>,
+    },
+    /// Preview an artifact as bounded, redacted text.
+    Read {
+        path: PathBuf,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Index an existing artifact directory.
+    Register {
+        #[command(flatten)]
+        project: ProjectArgs,
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        run_id: Option<u64>,
+        #[arg(long)]
+        workflow: Option<String>,
+    },
+    /// Remove index entries whose directories are missing.
+    Prune {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -435,6 +482,152 @@ fn print_pull(pull: &PullResult) {
     }
 }
 
+fn print_bundle(bundle: &ArtifactBundle) {
+    println!("{} · {}", terminal_text(&bundle.project_name), bundle.id);
+    println!(
+        "Project: {}",
+        terminal_text(&bundle.project_path.to_string_lossy())
+    );
+    println!(
+        "Directory: {}",
+        terminal_text(&bundle.root_dir.to_string_lossy())
+    );
+    println!(
+        "Indexed: {} · {} · {} files · {} bytes{}",
+        bundle.pulled_at,
+        terminal_text(&bundle.source),
+        bundle.total_files,
+        bundle.total_bytes,
+        if bundle.exists { "" } else { " · missing" },
+    );
+    for (label, value) in [
+        ("Repository", &bundle.repo_slug),
+        ("Workflow", &bundle.workflow),
+        ("Branch", &bundle.branch),
+    ] {
+        if let Some(value) = value {
+            println!("{label}: {}", terminal_text(value));
+        }
+    }
+    if bundle.run_id > 0 {
+        let url = bundle.run_url.as_deref().unwrap_or_default();
+        println!("Run #{} {}", bundle.run_id, terminal_text(url));
+    }
+    if let Some(report) = &bundle.headless_report {
+        println!(
+            "Headless: {}",
+            if report.overall_pass { "PASS" } else { "FAIL" }
+        );
+    }
+    if let Some(metric) = &bundle.cache_metric {
+        println!("Cache: {}", terminal_text(&metric.summary_label));
+    }
+    if !bundle.files.is_empty() {
+        println!("\n{:<12} {:>12}  Path", "Kind", "Bytes");
+        for file in &bundle.files {
+            println!(
+                "{:<12} {:>12}  {}",
+                file.kind.to_string(),
+                file.size_bytes,
+                terminal_text(&file.rel_path)
+            );
+        }
+    }
+}
+
+fn artifacts(
+    engine: &StratosEngine,
+    command: ArtifactsAction,
+    invocation: &mut telemetry::Invocation,
+) -> Result<()> {
+    match command {
+        ArtifactsAction::List { project, all } => {
+            let filter = if all {
+                None
+            } else {
+                project
+                    .dir
+                    .clone()
+                    .or_else(|| activity::project_root(project.dir()))
+            };
+            let bundles = engine.list_artifact_bundles(filter.as_deref());
+            if project.json {
+                print_json(&bundles)?;
+            } else if bundles.is_empty() {
+                println!("No artifact bundles found.");
+            } else {
+                println!("{:<20} {:>12} {:>8}  Directory", "Project", "Run", "Files");
+                for bundle in bundles {
+                    println!(
+                        "{:<20} {:>12} {:>8}  {}{}",
+                        terminal_text(&bundle.project_name),
+                        bundle.run_id,
+                        bundle.total_files,
+                        terminal_text(&bundle.root_dir.to_string_lossy()),
+                        if bundle.exists { "" } else { " (missing)" },
+                    );
+                }
+            }
+        }
+        ArtifactsAction::Show { project, run_id } => {
+            let bundle = engine
+                .list_artifact_bundles(Some(project.dir()))
+                .into_iter()
+                .find(|bundle| run_id.is_none_or(|id| bundle.run_id == id))
+                .context("No matching artifact bundle found for this project")?;
+            if project.json {
+                print_json(&bundle)?;
+            } else {
+                print_bundle(&bundle);
+            }
+        }
+        ArtifactsAction::Read {
+            path,
+            max_bytes,
+            json,
+        } => {
+            let preview = engine.read_artifact_preview(&path, max_bytes)?;
+            if json {
+                print_json(&preview)?;
+            } else {
+                let content = terminal_text(&preview.content);
+                print!("{content}");
+                if !content.ends_with('\n') {
+                    println!();
+                }
+                if preview.truncated {
+                    eprintln!("Preview truncated ({} bytes in file).", preview.total_bytes);
+                }
+            }
+        }
+        ArtifactsAction::Register {
+            project,
+            path,
+            run_id,
+            workflow,
+        } => {
+            let bundle =
+                engine.register_artifact_dir(project.dir(), &path, run_id, workflow, "register")?;
+            invocation
+                .update(|op| op.detail = format!("Indexed {} artifact files", bundle.total_files));
+            if project.json {
+                print_json(&bundle)?;
+            } else {
+                print_bundle(&bundle);
+            }
+        }
+        ArtifactsAction::Prune { json } => {
+            let removed = engine.prune_artifact_bundles()?;
+            if json {
+                print_json(&serde_json::json!({ "removed": removed }))?;
+            } else {
+                println!("Pruned {removed} missing artifact bundles.");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pool(action: PoolAction) -> Result<u8> {
     let mut settings = config::load_config()?;
     match action {
@@ -578,7 +771,7 @@ async fn run(action: Option<Action>) -> Result<u8> {
                 let snapshot = StratosEngine::load()?.inspect_project(&dir, false).await?;
                 print_snapshot(&snapshot);
             } else {
-                println!("stratos: status · onboard · run · release · headless · pull · logs · r2 · pool · health\nRun stratos --help for options or stratos agent-snippet for a quick start.");
+                println!("stratos: status · onboard · run · release · headless · pull · artifacts · logs · r2 · pool · health\nRun stratos --help for options or stratos agent-snippet for a quick start.");
             }
             return Ok(0);
         }
@@ -590,7 +783,7 @@ async fn run(action: Option<Action>) -> Result<u8> {
 }
 
 async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Result<u8> {
-    let engine = StratosEngine::load()?;
+    let engine = StratosEngine::load()?.with_cli_artifact_source();
     match action {
         Action::Status {
             project,
@@ -750,8 +943,10 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
                 Some(id) => id,
                 None => engine.latest_run_id(project.dir(), true).await?,
             };
-            let out =
-                out.unwrap_or_else(|| PathBuf::from("stratos-artifacts").join(run_id.to_string()));
+            let out = match out {
+                Some(out) => out,
+                None => engine.default_pull_dir(project.dir(), run_id)?,
+            };
             let result = engine
                 .pull_artifacts(project.dir(), Some(run_id), artifact.as_deref(), &out)
                 .await?;
@@ -778,6 +973,7 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
                 return Ok(3);
             }
         }
+        Action::Artifacts { command } => artifacts(&engine, command, activity)?,
         Action::Logs {
             project,
             run_id,

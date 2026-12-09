@@ -25,6 +25,55 @@ pub fn cache_dir() -> Result<PathBuf> {
     Ok(project_dirs()?.cache_dir().to_path_buf())
 }
 
+/// Inspect a path without accepting symlinks in any component.
+pub(crate) fn symlink_free_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let path = std::path::absolute(path)?;
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for component in ancestors.into_iter().rev() {
+        reject_symlink(component)?;
+    }
+    reject_symlink(&path)
+}
+
+fn reject_symlink(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Symlinks are not allowed",
+        ));
+    }
+    Ok(metadata)
+}
+
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    let before = symlink_free_metadata(path)?;
+    if before.is_file() {
+        let file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        let current = symlink_free_metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |metadata: &fs::Metadata| (metadata.dev(), metadata.ino());
+            if identity(&metadata) != identity(&before) && identity(&metadata) != identity(&current)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "File changed while opening",
+                ));
+            }
+        }
+        if metadata.is_file() && current.is_file() {
+            return Ok((file, metadata));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Expected a regular file",
+    ))
+}
+
 pub fn load_config() -> Result<StratosConfig> {
     load_config_at(&config_path()?)
 }
@@ -211,7 +260,7 @@ pub fn remove_project(config: &mut StratosConfig, path: &Path) -> bool {
     previous != config.projects.len()
 }
 
-pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+pub fn same_path(left: &Path, right: &Path) -> bool {
     left == right || left.canonicalize().is_ok_and(|path| path == right)
 }
 

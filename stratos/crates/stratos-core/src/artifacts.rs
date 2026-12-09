@@ -1,0 +1,760 @@
+//! Local artifact vault, durable bundle index, and bounded text previews.
+
+use crate::{
+    config, github,
+    model::{ArtifactBundle, ArtifactFileEntry, ArtifactFileKind, ArtifactTextPreview},
+    secrets::{redaction_values, sanitize_env},
+};
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+use std::{
+    cmp::Reverse,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+pub use crate::model::RegisterBundleMeta;
+
+const BUNDLE_LIMIT: usize = 80;
+const PREVIEW_LIMIT: usize = 1_048_576;
+const JSON_PRETTY_LIMIT: usize = 512 * 1024;
+const BINARY_PROBE: usize = 4096;
+
+pub fn vault_root() -> Result<PathBuf> {
+    Ok(config::cache_dir()?.join("artifacts"))
+}
+
+pub fn index_path() -> Result<PathBuf> {
+    Ok(config::cache_dir()?.join("artifact-index.json"))
+}
+
+pub fn vault_run_dir(project_root: &Path, run_id: u64) -> Result<PathBuf> {
+    Ok(run_dir(
+        &vault_root()?,
+        &project_root.canonicalize()?,
+        run_id,
+    ))
+}
+
+fn run_dir(vault: &Path, project: &Path, run_id: u64) -> PathBuf {
+    let name: String = file_name(project)
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = name.trim_matches('_');
+    let name = if name.is_empty() { "project" } else { name };
+    // Leave room for the hash and avoid exceeding the filesystem's component length
+    // when replacement underscores or a multibyte project name fill the original name.
+    let name = &name[..name.floor_char_boundary(240)];
+    let run = if run_id == 0 {
+        format!("manual-{}", Utc::now().timestamp())
+    } else {
+        format!("run-{run_id}")
+    };
+    vault
+        .join(format!("{name}-{}", path_hash(project)))
+        .join(run)
+}
+
+fn path_hash(path: &Path) -> String {
+    hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes())[..4])
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+struct Index(PathBuf);
+
+impl Index {
+    fn local() -> Result<Self> {
+        Ok(Self(index_path()?))
+    }
+
+    fn read(&self) -> Result<Vec<ArtifactBundle>> {
+        match config::open_regular_file(&self.0) {
+            Ok((file, _)) => serde_json::from_reader(file).context("Invalid artifact index"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error).context("Could not read the artifact index"),
+        }
+    }
+
+    fn update<T>(&self, edit: impl FnOnce(&mut Vec<ArtifactBundle>) -> (T, bool)) -> Result<T> {
+        let lock_path = self.0.with_extension("lock");
+        match config::symlink_free_metadata(&lock_path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => bail!("Expected a regular artifact index lock file"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Could not inspect the artifact index lock"),
+        }
+        let _lock = config::lock_file(&lock_path)?;
+        let mut bundles = self.read()?;
+        let (result, changed) = edit(&mut bundles);
+        if changed {
+            bundles.sort_by_key(|bundle| Reverse(bundle.pulled_at));
+            bundles.truncate(BUNDLE_LIMIT);
+            config::write_json_atomic(&self.0, &bundles)
+                .context("Could not save the artifact index")?;
+        }
+        Ok(result)
+    }
+
+    fn upsert(&self, mut bundle: ArtifactBundle) -> Result<ArtifactBundle> {
+        self.update(|bundles| {
+            if let Some(previous) = bundles.iter_mut().find(|old| old.id == bundle.id) {
+                bundle.workflow = bundle.workflow.or_else(|| previous.workflow.clone());
+                bundle.branch = bundle.branch.or_else(|| previous.branch.clone());
+                bundle.repo_slug = bundle.repo_slug.or_else(|| previous.repo_slug.clone());
+                bundle.run_url = bundle.run_url.or_else(|| previous.run_url.clone());
+                *previous = bundle.clone();
+            } else {
+                bundles.push(bundle.clone());
+            }
+            (bundle, true)
+        })
+    }
+
+    fn list(&self, project_filter: Option<&Path>) -> Vec<ArtifactBundle> {
+        let mut bundles = self.read().unwrap_or_default();
+        if let Some(project) = project_filter {
+            bundles.retain(|bundle| config::same_path(project, &bundle.project_path));
+        }
+        for bundle in &mut bundles {
+            bundle.exists = bundle_exists(&bundle.root_dir);
+        }
+        bundles
+    }
+
+    fn prune(&self) -> Result<usize> {
+        self.update(|bundles| {
+            let count = bundles.len();
+            bundles.retain(
+                |bundle| match config::symlink_free_metadata(&bundle.root_dir) {
+                    Ok(metadata) => metadata.is_dir(),
+                    Err(error) => error.kind() != io::ErrorKind::NotFound,
+                },
+            );
+            let removed = count - bundles.len();
+            (removed, removed > 0)
+        })
+    }
+}
+
+fn bundle_exists(root: &Path) -> bool {
+    config::symlink_free_metadata(root).is_ok_and(|metadata| metadata.is_dir())
+}
+
+pub fn list_bundles(project_filter: Option<&Path>) -> Vec<ArtifactBundle> {
+    Index::local().map_or_else(|_| Vec::new(), |index| index.list(project_filter))
+}
+
+pub fn latest_bundle_for_project(project: &Path) -> Option<ArtifactBundle> {
+    list_bundles(Some(project)).into_iter().next()
+}
+
+pub fn prune_missing_bundles() -> Result<usize> {
+    Index::local()?.prune()
+}
+
+pub fn register_bundle(meta: RegisterBundleMeta) -> Result<ArtifactBundle> {
+    register_with_hub(meta, discover_hub().as_deref())
+}
+
+pub(crate) fn register_with_hub(
+    meta: RegisterBundleMeta,
+    hub: Option<&Path>,
+) -> Result<ArtifactBundle> {
+    let mut bundle = scan_bundle_dir(meta)?;
+    let values = redaction_values(
+        [bundle.project_path.as_path(), bundle.root_dir.as_path()]
+            .into_iter()
+            .chain(hub),
+    );
+    let scrub = |text: &str| sanitize_env(text, &values);
+    scrub_bundle(&mut bundle, scrub);
+    Index::local()?.upsert(bundle)
+}
+
+fn discover_hub() -> Option<PathBuf> {
+    config::discover_hub_root(&config::load_config().unwrap_or_default())
+}
+
+fn scan_bundle_dir(meta: RegisterBundleMeta) -> Result<ArtifactBundle> {
+    let project_path = meta
+        .project_path
+        .canonicalize()
+        .context("Could not open the project directory")?;
+    if !project_path.is_dir() || !checked_directory(&meta.root_dir)? {
+        bail!("Artifact registration requires a project directory and an artifact directory");
+    }
+    let root_dir = meta.root_dir.canonicalize()?;
+    let project_hash = path_hash(&project_path);
+    let id = if meta.run_id > 0 {
+        format!("{project_hash}-run-{}", meta.run_id)
+    } else {
+        format!("{project_hash}-dir-{}", path_hash(&root_dir))
+    };
+    let mut bundle = ArtifactBundle {
+        id,
+        project_name: if meta.project_name.is_empty() {
+            file_name(&project_path)
+        } else {
+            meta.project_name
+        },
+        project_path,
+        repo_slug: meta.repo_slug,
+        workflow: meta.workflow,
+        branch: meta.branch,
+        run_id: meta.run_id,
+        run_url: meta.run_url,
+        root_dir,
+        exists: true,
+        pulled_at: Utc::now(),
+        source: if meta.source.is_empty() {
+            "register".into()
+        } else {
+            meta.source
+        },
+        ..ArtifactBundle::default()
+    };
+    let mut pending = vec![bundle.root_dir.clone()];
+    while let Some(dir) = pending.pop() {
+        if !checked_directory(&dir)? {
+            continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                let metadata = fs::symlink_metadata(&path)?;
+                if !metadata.is_file() {
+                    continue;
+                }
+                let kind = classify(&path, &metadata);
+                match kind {
+                    ArtifactFileKind::Image => bundle.image_count += 1,
+                    ArtifactFileKind::ReportJson => bundle.report_count += 1,
+                    ArtifactFileKind::Text | ArtifactFileKind::Log => bundle.log_count += 1,
+                    ArtifactFileKind::ModJar
+                    | ArtifactFileKind::Firmware
+                    | ArtifactFileKind::Binary
+                    | ArtifactFileKind::Archive => bundle.binary_count += 1,
+                    ArtifactFileKind::Other => {}
+                }
+                let rel_path = path
+                    .strip_prefix(&bundle.root_dir)?
+                    .iter()
+                    .map(|part| part.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                bundle.total_bytes = bundle.total_bytes.saturating_add(metadata.len());
+                bundle.files.push(ArtifactFileEntry {
+                    name: file_name(&path),
+                    path,
+                    rel_path,
+                    kind,
+                    size_bytes: metadata.len(),
+                    modified_at: metadata.modified().ok().map(Into::into),
+                });
+            }
+        }
+    }
+    bundle.files.sort_unstable_by(|left, right| {
+        (left.kind, &left.rel_path).cmp(&(right.kind, &right.rel_path))
+    });
+    bundle.total_files = bundle.files.len();
+    bundle.headless_report = github::inspect_headless_dir(&bundle.root_dir);
+    let mut paths: Vec<_> = bundle.files.iter().map(|file| file.path.clone()).collect();
+    paths.sort_unstable();
+    bundle.cache_metric = github::extract_downloaded_cache_metric(&paths);
+    Ok(bundle)
+}
+
+fn checked_directory(path: &Path) -> Result<bool> {
+    Ok(config::symlink_free_metadata(path)
+        .context("Could not inspect artifact directory")?
+        .is_dir())
+}
+
+fn classify(path: &Path, metadata: &fs::Metadata) -> ArtifactFileKind {
+    use ArtifactFileKind::*;
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Image,
+        "json" => ReportJson,
+        "log" => Log,
+        "md" | "txt" | "csv" | "tsv" | "toml" | "yml" | "yaml" | "xml" | "map" | "cfg" | "ini"
+        | "properties" => Text,
+        "jar" => ModJar,
+        "elf" | "bin" | "hex" | "uf2" => Firmware,
+        "zip" | "tar" | "gz" | "zst" | "xz" | "7z" | "tgz" => Archive,
+        "so" | "dll" | "dylib" | "exe" => Binary,
+        _ if is_executable(metadata) => Binary,
+        _ => Other,
+    }
+}
+
+fn is_executable(_metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        _metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+fn scrub_bundle(bundle: &mut ArtifactBundle, scrub: impl Fn(&str) -> String) {
+    let scrub_path = |path: &mut PathBuf| *path = scrub(&path.to_string_lossy()).into();
+    bundle.project_name = scrub(&bundle.project_name);
+    bundle.source = scrub(&bundle.source);
+    scrub_path(&mut bundle.project_path);
+    scrub_path(&mut bundle.root_dir);
+    for text in [
+        &mut bundle.workflow,
+        &mut bundle.branch,
+        &mut bundle.repo_slug,
+        &mut bundle.run_url,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *text = scrub(text);
+    }
+    for file in &mut bundle.files {
+        scrub_path(&mut file.path);
+        file.name = scrub(&file.name);
+        file.rel_path = scrub(&file.rel_path);
+    }
+    if let Some(metric) = &mut bundle.cache_metric {
+        metric.summary_label = scrub(&metric.summary_label);
+    }
+    if let Some(report) = &mut bundle.headless_report {
+        scrub_path(&mut report.raw_dir);
+        for path in report
+            .summary_json_path
+            .iter_mut()
+            .chain(&mut report.all_screenshots)
+        {
+            scrub_path(path);
+        }
+        for verdict in &mut report.scenarios {
+            verdict.name = scrub(&verdict.name);
+            verdict.status = scrub(&verdict.status);
+            for check in &mut verdict.failed_checks {
+                *check = scrub(check);
+            }
+            for path in verdict.json_path.iter_mut().chain(&mut verdict.screenshots) {
+                scrub_path(path);
+            }
+        }
+    }
+}
+
+pub fn read_text_preview(path: &Path, max_bytes: usize) -> Result<ArtifactTextPreview> {
+    read_preview_with_hub(path, max_bytes, discover_hub().as_deref())
+}
+
+pub(crate) fn read_preview_with_hub(
+    path: &Path,
+    max_bytes: usize,
+    hub: Option<&Path>,
+) -> Result<ArtifactTextPreview> {
+    let name = file_name(path);
+    if name == ".env" || name.starts_with(".env.") {
+        bail!("Credential files cannot be previewed");
+    }
+    let (file, metadata) =
+        config::open_regular_file(path).context("Could not open artifact file")?;
+    let path = path.canonicalize()?;
+    let kind = classify(&path, &metadata);
+    if !kind.is_text_readable() && kind != ArtifactFileKind::Other {
+        bail!("Artifact is not a text file ({kind})");
+    }
+    let cap = max_bytes.clamp(1024, PREVIEW_LIMIT);
+    let mut bytes = Vec::new();
+    file.take((cap + 1).max(BINARY_PROBE) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes[..bytes.len().min(BINARY_PROBE)].contains(&0)
+        && (!kind.is_text_readable() || std::str::from_utf8(&bytes).is_err())
+    {
+        bail!("Artifact appears to be binary");
+    }
+    let projects = Index::local()
+        .and_then(|index| index.read())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|bundle| path.starts_with(&bundle.root_dir))
+        .map(|bundle| bundle.project_path)
+        .collect::<Vec<_>>();
+    let values = redaction_values(
+        path.ancestors()
+            .skip(1)
+            .chain(projects.iter().map(PathBuf::as_path))
+            .chain(hub),
+    );
+    let scrub = |text: &str| sanitize_env(text, &values);
+    let mut truncated = bytes.len() > cap;
+    let pretty =
+        if kind == ArtifactFileKind::ReportJson && !truncated && bytes.len() <= JSON_PRETTY_LIMIT {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                .map(|pretty| scrub(&pretty))
+                .filter(|pretty| pretty.len() <= cap)
+        } else {
+            None
+        };
+    let is_pretty_json = pretty.is_some();
+    let mut content = pretty.unwrap_or_else(|| scrub(&String::from_utf8_lossy(&bytes)));
+    if content.len() > cap {
+        content.truncate(content.floor_char_boundary(cap));
+        truncated = true;
+    }
+    Ok(ArtifactTextPreview {
+        path: scrub(&path.to_string_lossy()).into(),
+        name: scrub(&name),
+        kind,
+        line_count: content.lines().count(),
+        content,
+        total_bytes: metadata.len(),
+        truncated,
+        is_pretty_json,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::SecretValue;
+
+    #[test]
+    fn classifies_and_counts_files_in_display_order() -> Result<()> {
+        use ArtifactFileKind::*;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("nested"))?;
+        for name in [
+            "nested/capture.PNG",
+            "cover.gif",
+            "hub-headless-summary.json",
+            "hub-cpp-stats.json",
+            "validation.json",
+            "mod.jar",
+            "board.elf",
+            "board.bin",
+            "board.hex",
+            "board.uf2",
+            "plugin.so",
+            "bundle.tar.zst",
+            "hub-cpp.log",
+            "readme.md",
+            "unknown.data",
+        ] {
+            fs::write(root.join(name), "")?;
+        }
+        fs::write(
+            root.join("hub-cpp-stats.json"),
+            r#"{"sccacheMode":"r2","cacheHits":8,"cacheMisses":2}"#,
+        )?;
+        fs::write(
+            root.join("hub-headless-summary.json"),
+            r#"{"result":"PASS","scenarios":[{"scenario":"render","status":"PASS","checks":"1/1"}]}"#,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let executable = root.join("tool");
+            fs::write(&executable, "")?;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(root.join("readme.md"), fs::Permissions::from_mode(0o755))?;
+            symlink(root.join("nested"), root.join("linked-dir"))?;
+            symlink(
+                root.join("hub-cpp-stats.json"),
+                root.join("linked-stats.json"),
+            )?;
+            assert!(scan_bundle_dir(RegisterBundleMeta {
+                project_path: root.into(),
+                root_dir: root.join("linked-dir"),
+                ..RegisterBundleMeta::default()
+            })
+            .is_err());
+        }
+        let bundle = scan_bundle_dir(RegisterBundleMeta {
+            project_path: root.into(),
+            root_dir: root.into(),
+            ..RegisterBundleMeta::default()
+        })?;
+        let files: Vec<_> = bundle
+            .files
+            .iter()
+            .map(|file| (file.kind, file.rel_path.as_str()))
+            .collect();
+        let mut expected = vec![
+            (Image, "cover.gif"),
+            (Image, "nested/capture.PNG"),
+            (ReportJson, "hub-cpp-stats.json"),
+            (ReportJson, "hub-headless-summary.json"),
+            (ReportJson, "validation.json"),
+            (ModJar, "mod.jar"),
+            (Firmware, "board.bin"),
+            (Firmware, "board.elf"),
+            (Firmware, "board.hex"),
+            (Firmware, "board.uf2"),
+            (Binary, "plugin.so"),
+            (Archive, "bundle.tar.zst"),
+            (Log, "hub-cpp.log"),
+            (Text, "readme.md"),
+            (Other, "unknown.data"),
+        ];
+        if cfg!(unix) {
+            expected.insert(11, (Binary, "tool"));
+        }
+        assert_eq!(files, expected);
+        assert_eq!(bundle.total_files, expected.len());
+        assert_eq!(
+            bundle.total_bytes,
+            bundle.files.iter().map(|file| file.size_bytes).sum::<u64>()
+        );
+        assert_eq!(
+            (bundle.image_count, bundle.report_count, bundle.log_count),
+            (2, 3, 2)
+        );
+        assert_eq!(bundle.binary_count, 7 + usize::from(cfg!(unix)));
+        assert!(bundle.files.iter().all(|file| file.modified_at.is_some()));
+        assert_eq!(bundle.cache_metric.unwrap().hits, 8);
+        assert!(bundle.headless_report.unwrap().overall_pass);
+        Ok(())
+    }
+
+    #[test]
+    fn persists_upserts_caps_and_prunes_without_removing_artifacts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let index_path = temp.path().join("artifact-index.json");
+        let index = Index(index_path.clone());
+        let project = temp.path().join("project");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for dir in [&project, &first, &second] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(first.join("keep.txt"), "first")?;
+        fs::write(second.join("keep.txt"), "second")?;
+        let run = |root_dir: &Path| RegisterBundleMeta {
+            project_path: project.clone(),
+            run_id: 42,
+            root_dir: root_dir.into(),
+            ..RegisterBundleMeta::default()
+        };
+        let old = index.upsert(scan_bundle_dir(RegisterBundleMeta {
+            workflow: Some("example.yml".into()),
+            branch: Some("main".into()),
+            repo_slug: Some("example/fixture".into()),
+            run_url: Some("https://github.com/example/fixture/actions/runs/42".into()),
+            ..run(&first)
+        })?)?;
+        let updated = index.upsert(scan_bundle_dir(run(&second))?)?;
+        assert_eq!(updated.id, old.id);
+        assert_eq!(updated.root_dir, second.canonicalize()?);
+        assert_eq!(updated.workflow, old.workflow);
+        assert_eq!(updated.branch, old.branch);
+        assert_eq!(updated.repo_slug, old.repo_slug);
+        assert_eq!(updated.run_url, old.run_url);
+        assert_eq!(updated.total_bytes, 6);
+        assert_eq!(Index(index_path.clone()).list(Some(&project)).len(), 1);
+
+        let manual = |dir: &Path| {
+            scan_bundle_dir(RegisterBundleMeta {
+                run_id: 0,
+                ..run(dir)
+            })
+        };
+        let manual_id = manual(&first)?.id;
+        assert_eq!(manual(&first)?.id, manual_id);
+        assert_ne!(manual(&second)?.id, manual_id);
+
+        for n in 1..=BUNDLE_LIMIT {
+            index.upsert(ArtifactBundle {
+                id: n.to_string(),
+                root_dir: first.clone(),
+                pulled_at: updated.pulled_at + chrono::TimeDelta::seconds(n as i64),
+                ..ArtifactBundle::default()
+            })?;
+        }
+        let bundles = index.list(None);
+        assert_eq!(bundles.len(), BUNDLE_LIMIT);
+        assert_eq!(bundles[0].id, "80");
+        assert_eq!(bundles.last().unwrap().id, "1");
+        assert!(index.list(Some(&project)).is_empty());
+
+        let missing = temp.path().join("missing");
+        fs::create_dir(&missing)?;
+        index.upsert(ArtifactBundle {
+            id: "missing".into(),
+            root_dir: missing.clone(),
+            exists: true,
+            pulled_at: Utc::now() + chrono::TimeDelta::hours(1),
+            ..ArtifactBundle::default()
+        })?;
+        fs::remove_dir(missing)?;
+        let before = fs::read(&index_path)?;
+        assert!(!index.list(None)[0].exists);
+        assert_eq!(fs::read(&index_path)?, before);
+        assert_eq!(index.prune()?, 1);
+        assert_eq!(index.prune()?, 0);
+        assert_eq!(fs::read_to_string(first.join("keep.txt"))?, "first");
+        assert_eq!(fs::read_to_string(second.join("keep.txt"))?, "second");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&index_path, &index_path.with_extension("lock")] {
+                assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vault_paths_preserve_unicode_and_distinguish_same_named_projects() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let a = temp.path().join("a/工程 Kit+1");
+        let b = temp.path().join("b/工程 Kit+1");
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(&b)?;
+        let path = vault_run_dir(&a, 7)?;
+        assert_eq!(vault_run_dir(&a.join("."), 7)?, path);
+        assert_ne!(vault_run_dir(&b, 7)?, path);
+        assert_eq!(path.file_name().unwrap(), "run-7");
+        let component = path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let (name, hash) = component.rsplit_once('-').unwrap();
+        assert_eq!(name, "工程_Kit_1");
+        assert_eq!(hash.len(), 8);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(vault_run_dir(&a, 0)?
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("manual-"));
+        let punctuation = temp.path().join("???");
+        fs::create_dir(&punctuation)?;
+        assert!(vault_run_dir(&punctuation, 0)?
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("project-"));
+        Ok(())
+    }
+
+    #[test]
+    fn text_previews_are_readable_bounded_and_redacted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(
+            root.join(".env.local"),
+            "CACHE_TOKEN=fixture-preview-token\n",
+        )?;
+        let json = root.join("report.json");
+        fs::write(
+            &json,
+            r#"{"result":"PASS","message":"fixture-preview-token"}"#,
+        )?;
+        let preview = read_text_preview(&json, 1024)?;
+        assert!(preview.is_pretty_json);
+        assert!(!preview.truncated);
+        assert_eq!(preview.line_count, 4);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&preview.content)?["message"],
+            "[REDACTED]"
+        );
+
+        let text = root.join("console.log");
+        fs::write(
+            &text,
+            format!("{}fixture-preview-token\n", "a".repeat(1018)),
+        )?;
+        let preview = read_text_preview(&text, 1)?;
+        assert!(preview.truncated);
+        assert!(preview.content.len() <= 1024);
+        assert!(!preview.content.contains("fixture"));
+        assert_eq!(preview.total_bytes, fs::metadata(&text)?.len());
+
+        let binary = root.join("unknown");
+        let mut bytes = vec![b'a'; 2000];
+        bytes.push(0);
+        fs::write(&binary, bytes)?;
+        assert!(read_text_preview(&binary, 1024)
+            .unwrap_err()
+            .to_string()
+            .contains("binary"));
+        assert!(read_text_preview(root, 1024).is_err());
+        assert!(read_text_preview(&root.join(".env.local"), 1024).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.join("link.json");
+            symlink(json, &link)?;
+            assert!(
+                format!("{:#}", read_text_preview(&link, 1024).unwrap_err()).contains("Symlinks")
+            );
+            let linked_dir = root.join("linked");
+            symlink(root, &linked_dir)?;
+            assert!(read_text_preview(&linked_dir.join("report.json"), 1024).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scrubbed_index_entries_never_persist_headless_secrets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let files = root.join("files");
+        fs::create_dir(&files)?;
+        fs::write(
+            files.join("hub-headless-summary.json"),
+            r#"{"result":"FAIL","scenarios":[{"scenario":"render","status":"fixture-report-token","detail":"failed with fixture-report-token"}]}"#,
+        )?;
+        let mut bundle = scan_bundle_dir(RegisterBundleMeta {
+            project_path: root.into(),
+            workflow: Some("workflow-fixture-report-token".into()),
+            root_dir: files,
+            ..RegisterBundleMeta::default()
+        })?;
+        let values = [("GH_TOKEN".into(), SecretValue::new("fixture-report-token"))]
+            .into_iter()
+            .collect();
+        scrub_bundle(&mut bundle, |text| sanitize_env(text, &values));
+        let index = Index(root.join("artifact-index.json"));
+        index.upsert(bundle)?;
+        let stored = fs::read_to_string(index.0)?;
+        assert!(!stored.contains("fixture-report-token"));
+        assert!(stored.contains("failed with [REDACTED]"));
+        assert!(stored.contains("\"status\": \"[REDACTED]\""));
+        Ok(())
+    }
+}

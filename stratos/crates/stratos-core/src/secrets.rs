@@ -1,8 +1,9 @@
 //! Non-executing dotenv parsing and explicit credential redaction.
 
+use crate::config;
 use anyhow::{bail, Context, Result};
 use regex::Regex;
-use std::{borrow::Cow, collections::BTreeMap, fmt, fs, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, env, fmt, fs, io::Read, path::Path};
 use url::Url;
 
 const REQUIRED: [&str; 4] = [
@@ -67,6 +68,56 @@ pub type EnvValues = BTreeMap<String, SecretValue>;
 pub fn load_env_file(path: &Path) -> Result<EnvValues> {
     let text = fs::read_to_string(path).context("Could not read the hub credential file")?;
     parse_env(&text)
+}
+
+pub(crate) fn redaction_values<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> EnvValues {
+    let mut values = EnvValues::new();
+    for (index, dir) in dirs.into_iter().enumerate() {
+        let Ok((file, _)) = config::open_regular_file(&dir.join(".env.local")) else {
+            continue;
+        };
+        let mut text = String::new();
+        if file.take(1_048_577).read_to_string(&mut text).is_ok() && text.len() <= 1_048_576 {
+            for line in text.lines() {
+                if let Ok(assignments) = parse_env(line) {
+                    values.extend(
+                        assignments
+                            .into_iter()
+                            .map(|(key, value)| (format!("{index}:{key}"), value)),
+                    );
+                }
+            }
+        }
+    }
+    for key in [
+        "R2_ENDPOINT",
+        "R2_BUCKET",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "CACHE_TOKEN",
+        "MC_HUB_CC_KEY",
+        "MC_HUB_CACHE_PASS",
+        "HUB_S3_ENDPOINT",
+        "HUB_S3_BUCKET",
+        "HUB_S3_KEY_ID",
+        "HUB_S3_SECRET",
+        "MC_HUB_S3_ENDPOINT",
+        "MC_HUB_S3_BUCKET",
+        "MC_HUB_S3_KEY_ID",
+        "MC_HUB_S3_SECRET",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ] {
+        if let Ok(value) = env::var(key) {
+            values.insert(format!("PROCESS_{key}"), SecretValue::new(value));
+        }
+    }
+    values
 }
 
 fn parse_env(text: &str) -> Result<EnvValues> {
@@ -228,6 +279,7 @@ pub(crate) fn sanitize_env(input: &str, values: &EnvValues) -> String {
 fn redact<'a>(input: &str, values: impl Iterator<Item = (&'a str, &'a SecretValue)>) -> String {
     let mut needles = Vec::new();
     for (key, value) in values {
+        let key = key.rsplit(':').next().unwrap_or(key);
         let key = key.strip_prefix("PROCESS_").unwrap_or(key);
         let key = match key {
             "HUB_S3_ENDPOINT" | "MC_HUB_S3_ENDPOINT" => "R2_ENDPOINT",
@@ -242,9 +294,18 @@ fn redact<'a>(input: &str, values: impl Iterator<Item = (&'a str, &'a SecretValu
                 ]
                 .iter()
                 .any(|word| needle.trim().eq_ignore_ascii_case(word))
-                && input.contains(needle.as_ref())
             {
-                needles.push(needle);
+                if input.contains(needle.as_ref()) {
+                    needles.push(needle.clone());
+                }
+                if needle.contains(['"', '\\']) || needle.chars().any(char::is_control) {
+                    if let Ok(encoded) = serde_json::to_string(needle.as_ref()) {
+                        let escaped = &encoded[1..encoded.len() - 1];
+                        if input.contains(escaped) {
+                            needles.push(Cow::Owned(escaped.to_owned()));
+                        }
+                    }
+                }
             }
         };
         let value = value.expose();

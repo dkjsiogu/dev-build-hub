@@ -27,7 +27,14 @@ pub enum UiAction {
         run_id: Option<u64>,
         artifact: Option<String>,
     },
+    RefreshArtifacts,
+    PruneArtifacts,
+    LoadTextPreview {
+        path: PathBuf,
+        max_bytes: usize,
+    },
     RequestImage(PathBuf),
+    RequestThumb(PathBuf),
     SetHubRoot(PathBuf),
     ToggleTheme(ThemeMode),
     CopyText {

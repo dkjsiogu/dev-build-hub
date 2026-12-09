@@ -241,7 +241,15 @@ pub fn show_monitor(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &mut
     // ------------------------------------------------------------------
     // 2. 主区：全宽项目接入与运行状态路由表 + 底部内联 R2 存储分布
     // ------------------------------------------------------------------
-    let mut jump: Option<(std::path::PathBuf, Option<u64>, Option<String>)> = None;
+    enum OverviewJump {
+        Run {
+            path: std::path::PathBuf,
+            run_id: Option<u64>,
+            slug: Option<String>,
+        },
+        Artifacts(std::path::PathBuf),
+    }
+    let mut jump: Option<OverviewJump> = None;
     let storage_reserve_h = 112.0;
     let table_h = (ui.available_height() - storage_reserve_h - 24.0).max(180.0);
 
@@ -249,7 +257,15 @@ pub fn show_monitor(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &mut
         vec2(ui.available_width(), table_h),
         Layout::top_down(Align::LEFT),
         |ui| {
-            show_project_status_table(ui, state, p, &mut jump);
+            let mut raw_jump = None;
+            show_project_status_table(ui, state, p, &mut raw_jump);
+            if let Some((path, run_id, slug, to_artifacts)) = raw_jump {
+                jump = Some(if to_artifacts {
+                    OverviewJump::Artifacts(path)
+                } else {
+                    OverviewJump::Run { path, run_id, slug }
+                });
+            }
         },
     );
 
@@ -262,19 +278,25 @@ pub fn show_monitor(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &mut
     // ------------------------------------------------------------------
     show_inline_storage_strip(ui, state, p, actions);
 
-    if let Some((path, run_id, slug)) = jump {
-        state.select_project(path);
-        state.nav = NavSection::Fleet;
-        if let (Some(id), Some(s)) = (run_id, slug) {
-            state.selected_run_id = Some(id);
-            state.inspector_tab = InspectorTab::Runs;
-            state.run_detail_loading = true;
-            actions.push(UiAction::LoadRunDetail {
-                slug: s,
-                run_id: id,
-                include_logs: true,
-            });
+    match jump {
+        Some(OverviewJump::Artifacts(path)) => {
+            state.jump_to_project_artifacts(path);
         }
+        Some(OverviewJump::Run { path, run_id, slug }) => {
+            state.select_project(path);
+            state.nav = NavSection::Fleet;
+            if let (Some(id), Some(s)) = (run_id, slug) {
+                state.selected_run_id = Some(id);
+                state.inspector_tab = InspectorTab::Runs;
+                state.run_detail_loading = true;
+                actions.push(UiAction::LoadRunDetail {
+                    slug: s,
+                    run_id: id,
+                    include_logs: true,
+                });
+            }
+        }
+        None => {}
     }
 }
 
@@ -283,7 +305,7 @@ fn show_project_status_table(
     ui: &mut Ui,
     state: &AppState,
     p: Palette,
-    jump: &mut Option<(std::path::PathBuf, Option<u64>, Option<String>)>,
+    jump: &mut Option<(std::path::PathBuf, Option<u64>, Option<String>, bool)>,
 ) {
     let w = ui.available_width().max(560.0);
     let (hdr_rect, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
@@ -344,7 +366,7 @@ fn show_project_status_table(
                     (o.workflow.as_str(), step, o.started_at.elapsed().as_secs())
                 });
 
-                if show_table_row(
+                let (row_resp, art_clicked) = show_table_row(
                     ui,
                     state,
                     proj,
@@ -352,13 +374,14 @@ fn show_project_status_table(
                     gui_live,
                     latest_ev,
                     p,
-                )
-                .clicked()
-                {
+                );
+                if art_clicked {
+                    *jump = Some((proj.path.clone(), None, None, true));
+                } else if row_resp.clicked() {
                     let run_id = active_agent
                         .and_then(|op| op.run_id)
                         .or_else(|| proj.recent_runs.first().map(|r| r.id));
-                    *jump = Some((proj.path.clone(), run_id, proj.git.remote_slug.clone()));
+                    *jump = Some((proj.path.clone(), run_id, proj.git.remote_slug.clone(), false));
                 }
 
                 if idx + 1 < state.projects.len() {
@@ -384,7 +407,7 @@ impl ColumnGrid {
         let w = row.width().max(520.0);
         let status_w = 60.0;
         let cache_w = (w * 0.16).clamp(124.0, 180.0);
-        let artifacts_w = 64.0;
+        let artifacts_w = 76.0;
         let duration_w = 72.0;
         let access_w = (w * 0.13).clamp(100.0, 145.0);
         let rem = (w - status_w - cache_w - artifacts_w - duration_w - access_w - gap * 6.0).max(220.0);
@@ -458,7 +481,7 @@ fn show_table_row(
     active_gui: Option<(&str, &str, u64)>,
     latest_ev: Option<&AgentEvent>,
     p: Palette,
-) -> egui::Response {
+) -> (egui::Response, bool) {
     let last_run = proj.recent_runs.first();
     let latest_detail = state.latest_run_details.get(&proj.path).filter(|d| {
         last_run.is_some_and(|r| r.id == d.summary.id)
@@ -695,19 +718,43 @@ fn show_table_row(
         },
     );
 
-    // 5. 产物数（右对齐等宽）
-    let artifact_str = infer_artifact_count(state, proj, latest_detail, latest_ev);
+    // 5. 产物数（本地产物库已有文件时以雾蓝可点击徽标直达产物阅读器）
+    let local_art_badge = crate::views::artifacts::has_local_artifacts_for(state, &proj.path);
+    let artifact_str = local_art_badge
+        .clone()
+        .unwrap_or_else(|| infer_artifact_count(state, proj, latest_detail, latest_ev));
+    let mut art_clicked = false;
     ui.allocate_new_ui(
         egui::UiBuilder::new()
             .max_rect(grid.artifacts)
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
-            ui.label(
-                RichText::new(&artifact_str)
-                    .monospace()
-                    .size(12.5)
-                    .color(if artifact_str == "—" { p.dim } else { p.sub }),
-            );
+            if local_art_badge.is_some() {
+                let art_resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(&artifact_str)
+                                .monospace()
+                                .size(12.5)
+                                .color(p.accent),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text("本地产物已同步 · 点击直接查看截图 / 报告 / 成品");
+                if art_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if art_resp.clicked() {
+                    art_clicked = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new(&artifact_str)
+                        .monospace()
+                        .size(12.5)
+                        .color(if artifact_str == "—" { p.dim } else { p.sub }),
+                );
+            }
         },
     );
 
@@ -741,7 +788,7 @@ fn show_table_row(
         },
     );
 
-    resp
+    (resp, art_clicked)
 }
 
 fn infer_artifact_count(

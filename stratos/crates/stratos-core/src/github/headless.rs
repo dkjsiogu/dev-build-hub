@@ -1,4 +1,7 @@
-use crate::model::{HeadlessReport, ScenarioVerdict};
+use crate::{
+    config,
+    model::{HeadlessReport, ScenarioVerdict},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -15,6 +18,9 @@ pub(super) fn artifact_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        if !config::symlink_free_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -33,10 +39,7 @@ pub(super) fn artifact_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let file = fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let (file, _) = config::open_regular_file(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_JSON as u64 + 1)
         .read_to_end(&mut bytes)

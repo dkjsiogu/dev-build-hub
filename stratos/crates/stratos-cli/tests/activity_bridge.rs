@@ -96,7 +96,12 @@ case "$1 $2" in
                 fi ;;
             *) exit 1 ;;
         esac ;;
-    'run list') echo '[]' ;;
+    'run list')
+        if [[ "$*" = *' --status completed' ]]; then
+            echo '[{"databaseId":42,"workflowName":"Example CI","headBranch":"main","status":"completed","conclusion":"success"}]'
+        else
+            echo '[]'
+        fi ;;
     'workflow run') echo 'https://github.com/example/fixture/actions/runs/42' ;;
     'run view')
         if [[ "$*" = *' --log' ]]; then
@@ -110,8 +115,9 @@ case "$1 $2" in
         fi
         printf '{"databaseId":42,"workflowName":"Example CI","headBranch":"main","url":"https://github.com/example/fixture/actions/runs/42","status":"%s","conclusion":"%s","jobs":[{"databaseId":7,"name":"Build","steps":[{"name":"Build fake-cli-token","number":1,"status":"%s"}]}]}\n' "$status" "$conclusion" "$status" ;;
     'run download')
-        [[ ${MOCK_WATCH:-} = yes || ${8:-} = '--name=build-log' ]]
+        [[ ${MOCK_WATCH:-} = yes || ${MOCK_PULL:-} = yes || ${8:-} = '--name=build-log' ]]
         printf '{"sccacheMode":"r2","cacheHits":45,"cacheMisses":0,"cacheHitRatePct":100.0}' > "$7/hub-cpp-stats.json"
+        [[ ${MOCK_PULL_FAIL:-} != yes ]] || exit 1
         printf 'artifact log\n' > "$7/hub-cpp.log" ;;
     *) exit 1 ;;
 esac
@@ -208,5 +214,124 @@ esac
     assert_eq!(final_event["phase"], "Success");
     assert_eq!(final_event["cache_summary"], "R2 100.0% (45/45)");
     assert!(!history.contains("fake-cli-token"));
+
+    let index_path = root.join("cache/stratos/artifact-index.json");
+    let dispatched: Value = serde_json::from_slice(&fs::read(&index_path)?)?;
+    assert_eq!(dispatched[0]["workflow"], "example.yml");
+    assert_eq!(dispatched[0]["branch"], "main");
+    assert_eq!(
+        dispatched[0]["root_dir"],
+        root.join("pull").to_string_lossy().as_ref()
+    );
+    assert_eq!(dispatched[0]["cache_metric"]["hits"], 45);
+
+    let failed = cli(&root, &project)?
+        .env("MOCK_PULL", "yes")
+        .env("MOCK_PULL_FAIL", "yes")
+        .args(["pull", "--json"])
+        .output()?;
+    assert!(!failed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&index_path)?)?,
+        dispatched
+    );
+
+    let pulled = run_json(
+        cli(&root, &project)?
+            .env("MOCK_PULL", "yes")
+            .args(["pull", "--json"]),
+    )?;
+    let vault = PathBuf::from(pulled["out_dir"].as_str().unwrap());
+    assert!(vault.starts_with(root.join("cache/stratos/artifacts")));
+    assert_eq!(vault.file_name().unwrap(), "run-42");
+    assert!(vault.join("hub-cpp-stats.json").is_file());
+    assert!(!project.join("stratos-artifacts").exists());
+    let indexed: Value = serde_json::from_slice(&fs::read(&index_path)?)?;
+    assert_eq!(indexed.as_array().unwrap().len(), 1);
+    assert_eq!(indexed[0]["id"], dispatched[0]["id"]);
+    assert_eq!(indexed[0]["root_dir"], pulled["out_dir"]);
+    assert_eq!(indexed[0]["source"], "cli");
+
+    let events = root.join("cache/stratos/agent-events.jsonl");
+    let history = fs::read(&events)?;
+    let all = run_json(cli(&root, &project)?.args(["artifacts", "list", "--all", "--json"]))?;
+    assert_eq!(all, indexed);
+    let selected =
+        run_json(cli(&root, &project)?.args(["artifacts", "show", "--run-id", "42", "--json"]))?;
+    assert_eq!(selected, indexed[0]);
+    assert_eq!(selected["workflow"], "Example CI");
+    assert_eq!(selected["repo_slug"], "example/fixture");
+    let preview = run_json(
+        cli(&root, &project)?
+            .args(["artifacts", "read", "--json"])
+            .arg(vault.join("hub-cpp-stats.json")),
+    )?;
+    assert_eq!(preview["is_pretty_json"], true);
+    assert_eq!(preview["kind"], "ReportJson");
+    assert_eq!(fs::read(events)?, history);
+
+    let manual_project = root.join("manual-project");
+    let manual = root.join("manual-artifacts");
+    fs::create_dir(&manual_project)?;
+    fs::create_dir(&manual)?;
+    fs::write(manual_project.join("Cargo.toml"), "")?;
+    fs::write(
+        manual_project.join(".env.local"),
+        "CACHE_TOKEN=fixture-manual-token\n",
+    )?;
+    fs::write(
+        manual.join("readme.txt"),
+        "report: fake-cli-token fixture-manual-token\n",
+    )?;
+    let registered = run_json(
+        cli(&root, &manual_project)?
+            .args([
+                "artifacts",
+                "register",
+                "--workflow",
+                "manual.yml",
+                "--json",
+                "--path",
+            ])
+            .arg(&manual),
+    )?;
+    assert_eq!(registered["source"], "register");
+    assert_eq!(registered["total_files"], 1);
+    assert_eq!(registered["workflow"], "manual.yml");
+    let settings: Value =
+        serde_json::from_slice(&fs::read(root.join("config/stratos/config.json"))?)?;
+    assert!(settings["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["path"] == manual_project.to_string_lossy().as_ref()));
+    let latest = run_json(cli(&root, &manual_project)?.args(["artifacts", "show", "--json"]))?;
+    assert_eq!(latest, registered);
+    let preview = run_json(
+        cli(&root, &project)?
+            .args(["artifacts", "read", "--json"])
+            .arg(manual.join("readme.txt")),
+    )?;
+    assert_eq!(preview["content"], "report: [REDACTED] [REDACTED]\n");
+    let nested = project.join("nested");
+    fs::create_dir(&nested)?;
+    let local = run_json(cli(&root, &nested)?.args(["artifacts", "list", "--json"]))?;
+    assert_eq!(local, indexed);
+    let filtered = run_json(
+        cli(&root, &root)?
+            .args(["artifacts", "list", "--json", "--dir"])
+            .arg(&manual_project),
+    )?;
+    assert_eq!(filtered, serde_json::json!([registered]));
+    let outside = run_json(cli(&root, &root)?.args(["artifacts", "list", "--json"]))?;
+    assert_eq!(outside.as_array().unwrap().len(), 2);
+
+    fs::rename(&manual, root.join("moved-artifacts"))?;
+    let stale = run_json(cli(&root, &manual_project)?.args(["artifacts", "show", "--json"]))?;
+    assert_eq!(stale["exists"], false);
+    let pruned = run_json(cli(&root, &root)?.args(["artifacts", "prune", "--json"]))?;
+    assert_eq!(pruned["removed"], 1);
+    assert!(root.join("moved-artifacts/readme.txt").is_file());
+    assert!(vault.join("hub-cpp-stats.json").is_file());
     Ok(())
 }

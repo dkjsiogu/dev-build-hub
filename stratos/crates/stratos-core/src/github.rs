@@ -7,6 +7,7 @@ pub use headless::inspect_headless_dir;
 pub use metrics::{parse_cache_metrics, parse_stats_json};
 
 use crate::{
+    config,
     detect::valid_slug,
     model::{
         ArtifactInfo, CacheMetric, JobDetail, PullResult, RepoVisibility, RunDetail, RunStatus,
@@ -20,6 +21,7 @@ use regex::Regex;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{
     future::Future,
+    io,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::Duration,
@@ -345,6 +347,10 @@ async fn view(slug: &str, run_id: u64) -> Result<ApiRun> {
     .await
 }
 
+pub(crate) async fn run_summary(slug: &str, run_id: u64) -> Result<RunSummary> {
+    Ok(view(slug, run_id).await?.into_detail().summary)
+}
+
 async fn artifacts(slug: &str, run_id: u64) -> Result<Vec<ArtifactInfo>> {
     #[derive(Deserialize)]
     struct Page {
@@ -644,31 +650,12 @@ pub async fn download_artifacts(
     artifact_name: Option<&str>,
     out_dir: &Path,
 ) -> Result<PullResult> {
-    check_slug(slug)?;
-    tokio::fs::create_dir_all(out_dir)
-        .await
-        .context("Could not create the artifact output directory")?;
-    if tokio::fs::read_dir(out_dir)
-        .await?
-        .next_entry()
-        .await?
-        .is_some()
-    {
-        bail!("Artifact output directory must be empty to avoid mixing runs");
-    }
-    download(
-        slug,
-        run_id,
-        artifact_name,
-        out_dir,
-        Duration::from_secs(600),
-    )
-    .await?;
+    download_artifacts_to(slug, run_id, artifact_name, out_dir).await?;
     let out_dir = out_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let files = headless::artifact_files(&out_dir);
         let headless_report = headless::inspect_files(&out_dir, &files);
-        let cache_metric = downloaded_cache_metric(&files);
+        let cache_metric = extract_downloaded_cache_metric(&files);
         PullResult {
             run_id,
             out_dir,
@@ -681,7 +668,55 @@ pub async fn download_artifacts(
     .context("Could not inspect downloaded artifacts")
 }
 
-fn downloaded_cache_metric(files: &[PathBuf]) -> Option<CacheMetric> {
+pub(crate) async fn download_artifacts_to(
+    slug: &str,
+    run_id: u64,
+    artifact_name: Option<&str>,
+    out_dir: &Path,
+) -> Result<()> {
+    check_slug(slug)?;
+    let out_dir = std::path::absolute(out_dir)?;
+    match config::symlink_free_metadata(&out_dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect artifact output directory"),
+    }
+    tokio::fs::create_dir_all(&out_dir)
+        .await
+        .context("Could not create the artifact output directory")?;
+    config::symlink_free_metadata(&out_dir)?;
+    if tokio::fs::read_dir(&out_dir)
+        .await?
+        .next_entry()
+        .await?
+        .is_some()
+    {
+        bail!("Artifact output directory must be empty to avoid mixing runs");
+    }
+    let parent = out_dir
+        .parent()
+        .context("Expected an artifact output directory")?;
+    let staging = tempfile::Builder::new()
+        .prefix(".stratos-pull-")
+        .tempdir_in(parent)?;
+    download(
+        slug,
+        run_id,
+        artifact_name,
+        staging.path(),
+        Duration::from_secs(600),
+    )
+    .await?;
+    config::symlink_free_metadata(&out_dir)?;
+    // On Unix rename replaces the empty destination and fails if another pull filled it.
+    #[cfg(not(unix))]
+    tokio::fs::remove_dir(&out_dir).await?;
+    tokio::fs::rename(staging.path(), &out_dir)
+        .await
+        .context("Could not move downloaded artifacts into the output directory")
+}
+
+pub(crate) fn extract_downloaded_cache_metric(files: &[PathBuf]) -> Option<CacheMetric> {
     metrics::artifact_stats(files)
         .or_else(|| metrics::artifact_logs(files).find_map(|log| parse_cache_metrics(&log)))
 }
@@ -774,13 +809,17 @@ mod tests {
         std::fs::write(nested.join("hub-rust-stats.json"), "invalid")?;
         let files = headless::artifact_files(temp.path());
         assert_eq!(
-            downloaded_cache_metric(&files).unwrap().summary_label,
+            extract_downloaded_cache_metric(&files)
+                .unwrap()
+                .summary_label,
             "R2 100.0% (45/45)"
         );
         std::fs::remove_file(nested.join("hub-cpp-stats.json"))?;
         let files = headless::artifact_files(temp.path());
         assert_eq!(
-            downloaded_cache_metric(&files).unwrap().summary_label,
+            extract_downloaded_cache_metric(&files)
+                .unwrap()
+                .summary_label,
             "Local 90.0%"
         );
         Ok(())

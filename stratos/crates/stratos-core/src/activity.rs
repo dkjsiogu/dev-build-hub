@@ -2,13 +2,13 @@
 
 use crate::{
     config, detect,
-    secrets::{load_env_file, sanitize_env, EnvValues, SecretValue},
+    secrets::{redaction_values, sanitize_env, EnvValues},
 };
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -147,35 +147,7 @@ fn touch_project(path: &Path, project_dir: &Path, values: &EnvValues) -> Result<
 
 static CREDENTIALS: LazyLock<EnvValues> = LazyLock::new(|| {
     let settings = config::load_config().unwrap_or_default();
-    let mut values = config::discover_hub_root(&settings)
-        .and_then(|root| load_env_file(&root.join(".env.local")).ok())
-        .unwrap_or_default();
-    for key in [
-        "R2_ENDPOINT",
-        "R2_BUCKET",
-        "R2_ACCESS_KEY_ID",
-        "R2_SECRET_ACCESS_KEY",
-        "CACHE_TOKEN",
-        "MC_HUB_CC_KEY",
-        "MC_HUB_CACHE_PASS",
-        "HUB_S3_ENDPOINT",
-        "HUB_S3_BUCKET",
-        "HUB_S3_KEY_ID",
-        "HUB_S3_SECRET",
-        "MC_HUB_S3_ENDPOINT",
-        "MC_HUB_S3_BUCKET",
-        "MC_HUB_S3_KEY_ID",
-        "MC_HUB_S3_SECRET",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_ENTERPRISE_TOKEN",
-        "GITHUB_ENTERPRISE_TOKEN",
-    ] {
-        if let Ok(value) = env::var(key) {
-            values.insert(format!("PROCESS_{key}"), SecretValue::new(value));
-        }
-    }
-    values
+    redaction_values(config::discover_hub_root(&settings).as_deref())
 });
 
 fn with_store<T>(operation: impl FnOnce(ActivityStore<'_>) -> T) -> Result<T> {
@@ -372,6 +344,7 @@ fn pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::SecretValue;
 
     fn active(id: &str) -> ActiveAgentOp {
         let now = Utc::now();

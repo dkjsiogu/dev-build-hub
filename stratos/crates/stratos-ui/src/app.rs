@@ -2,7 +2,7 @@ use crate::actions::UiAction;
 use crate::fonts::install_system_fonts;
 use crate::state::{AppState, InspectorTab, LiveOpEntry, NavSection, Toast};
 use crate::theme::{apply_theme, hover_amount, mix, spring_rect_on_key, Palette, ThemeMode, R, R_CARD};
-use crate::views::{fleet, inspector, monitor, radar, system};
+use crate::views::{artifacts, fleet, inspector, monitor, radar, system};
 use crate::widgets::{
     fmt_bytes, hairline_h, inline_icon, primary_button, secondary_button, text_button,
     thin_segmented_bar, BarSegment, Icon,
@@ -279,15 +279,61 @@ impl StratosApp {
                             self.state.pulled_by_project.insert(project_path, pulled);
                             self.state.inspector_tab = InspectorTab::Artifacts;
                             self.state
-                                .push_toast(Toast::info(format!("已拉取 {n} 个产物文件")));
+                                .push_toast(Toast::info(format!("已拉取 {n} 个产物文件并入库")));
                         }
                         Err(e) => self.state.push_toast(Toast::error(format!("产物拉取失败：{e}"))),
                     }
                 }
-                WorkerEvent::ImageDecoded { path, result } => match result {
-                    Ok(img) => self.state.images.insert_decoded(ctx, path, img),
-                    Err(e) => self.state.images.insert_failed(path, e),
-                },
+                WorkerEvent::ArtifactsIndexUpdated(bundles) => {
+                    self.state.artifact_bundles = bundles;
+                    if let Some(sel) = &self.state.selected_bundle_id {
+                        if !self.state.artifact_bundles.iter().any(|b| &b.id == sel) {
+                            self.state.selected_bundle_id = None;
+                        }
+                    }
+                    if self.state.selected_bundle_id.is_none() {
+                        if let Some(first) = self.state.artifact_bundles.first() {
+                            self.state.select_artifact_bundle(first.id.clone());
+                        }
+                    }
+                }
+                WorkerEvent::ArtifactsPruned(removed) => {
+                    self.state.push_toast(Toast::info(if removed > 0 {
+                        format!("已清理 {removed} 条失效产物记录")
+                    } else {
+                        "没有需要清理的失效记录".to_owned()
+                    }));
+                }
+                WorkerEvent::TextPreviewLoaded { path, result } => {
+                    if self.state.selected_preview_file.as_ref() == Some(&path) {
+                        self.state.text_preview_loading = false;
+                        match *result {
+                            Ok(preview) => {
+                                self.state.text_preview_error = None;
+                                self.state.text_preview = Some(preview);
+                            }
+                            Err(err) => {
+                                self.state.text_preview = None;
+                                self.state.text_preview_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::ImageDecoded {
+                    path,
+                    thumb,
+                    result,
+                } => {
+                    let cache = if thumb {
+                        &mut self.state.thumbs
+                    } else {
+                        &mut self.state.images
+                    };
+                    match result {
+                        Ok(img) => cache.insert_decoded(ctx, path, img),
+                        Err(e) => cache.insert_failed(path, e),
+                    }
+                }
                 WorkerEvent::ErrorToast(msg) => {
                     self.state.push_toast(Toast::error(msg));
                 }
@@ -304,6 +350,7 @@ impl StratosApp {
                     self.worker.send(WorkerCmd::RefreshFleet { with_remote: true });
                     self.worker.send(WorkerCmd::RefreshR2 { force: false });
                     self.worker.send(WorkerCmd::RefreshHealth);
+                    self.worker.send(WorkerCmd::RefreshArtifacts);
                 }
                 UiAction::RefreshProject { path, with_remote } => {
                     self.state.refreshing_paths.insert(path.clone(), Instant::now());
@@ -409,8 +456,20 @@ impl StratosApp {
                         artifact,
                     });
                 }
+                UiAction::RefreshArtifacts => {
+                    self.worker.send(WorkerCmd::RefreshArtifacts);
+                }
+                UiAction::PruneArtifacts => {
+                    self.worker.send(WorkerCmd::PruneArtifacts);
+                }
+                UiAction::LoadTextPreview { path, max_bytes } => {
+                    self.worker.send(WorkerCmd::LoadTextPreview { path, max_bytes });
+                }
                 UiAction::RequestImage(path) => {
-                    self.worker.send(WorkerCmd::DecodeImage(path));
+                    self.worker.send(WorkerCmd::DecodeImage { path, thumb: false });
+                }
+                UiAction::RequestThumb(path) => {
+                    self.worker.send(WorkerCmd::DecodeImage { path, thumb: true });
                 }
                 UiAction::SetHubRoot(path) => {
                     self.worker.send(WorkerCmd::SetHubRoot(path));
@@ -453,8 +512,10 @@ impl StratosApp {
                 } else if i.key_pressed(Key::Num2) {
                     self.state.nav = NavSection::Fleet;
                 } else if i.key_pressed(Key::Num3) {
-                    self.state.nav = NavSection::Radar;
+                    self.state.nav = NavSection::Artifacts;
                 } else if i.key_pressed(Key::Num4) {
+                    self.state.nav = NavSection::Radar;
+                } else if i.key_pressed(Key::Num5) {
                     self.state.nav = NavSection::System;
                 }
             });
@@ -503,8 +564,15 @@ impl StratosApp {
                         "项目",
                         Some(self.state.projects.len()).filter(|n| *n > 0),
                     ),
-                    (2u64, NavSection::Radar, Icon::Radar, "存储", None),
-                    (3u64, NavSection::System, Icon::Shield, "设置", None),
+                    (
+                        2u64,
+                        NavSection::Artifacts,
+                        Icon::Camera,
+                        "产物",
+                        Some(self.state.artifact_bundles.len()).filter(|n| *n > 0),
+                    ),
+                    (3u64, NavSection::Radar, Icon::Radar, "存储", None),
+                    (4u64, NavSection::System, Icon::Shield, "设置", None),
                 ];
 
                 let active_bar_slot = ui.painter().add(egui::Shape::Noop);
@@ -787,6 +855,9 @@ impl eframe::App for StratosApp {
             .show(ctx, |ui| match self.state.nav {
                 NavSection::Monitor => monitor::show_monitor(ui, &mut self.state, p, &mut actions),
                 NavSection::Fleet => fleet::show_fleet_page(ui, &mut self.state, p, &mut actions),
+                NavSection::Artifacts => {
+                    artifacts::show_artifacts_page(ui, &mut self.state, p, &mut actions)
+                }
                 NavSection::Radar => radar::show_radar(ui, &mut self.state, p, &mut actions),
                 NavSection::System => system::show_system(
                     ui,

@@ -1,7 +1,10 @@
-use crate::model::{CacheBackend, CacheMetric};
+use crate::{
+    config,
+    model::{CacheBackend, CacheMetric},
+};
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, io::Read, path::Path, sync::LazyLock};
+use std::{collections::HashMap, io::Read, path::Path, sync::LazyLock};
 
 pub(super) const MAX_LOG_ARTIFACT: u64 = 5_000_000;
 
@@ -59,10 +62,7 @@ fn sccache_backend(mode: &str) -> CacheBackend {
 }
 
 fn read_text(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let (file, _) = config::open_regular_file(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_LOG_ARTIFACT + 1)
         .read_to_end(&mut bytes)
