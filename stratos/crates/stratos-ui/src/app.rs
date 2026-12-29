@@ -5,7 +5,7 @@ use crate::theme::{apply_theme, hover_amount, mix, spring_rect_on_key, Palette, 
 use crate::views::{artifacts, fleet, inspector, monitor, radar, system};
 use crate::widgets::{
     fmt_bytes, hairline_h, inline_icon, primary_button, secondary_button, text_button,
-    thin_segmented_bar, BarSegment, Icon,
+    thin_segmented_bar, BarSegment, Icon, PickOutcome,
 };
 use crate::worker::{WorkerBridge, WorkerCmd, WorkerEvent};
 use crossbeam_channel::{unbounded, Receiver};
@@ -76,14 +76,29 @@ impl StratosApp {
                 WorkerEvent::R2Loaded(res) => {
                     self.state.r2_loading = false;
                     match *res {
-                        Ok(report) => self.state.r2_report = Some(report),
-                        Err(e) => self.state.push_toast(Toast::error(format!("R2 读取失败：{e}"))),
+                        Ok(report) => {
+                            self.state.r2_error = None;
+                            self.state.r2_report = Some(report);
+                        }
+                        Err(e) => {
+                            self.state.r2_error = Some(e.clone());
+                            self.state.push_toast(Toast::error(format!("R2 读取失败：{e}")));
+                        }
                     }
+                }
+                WorkerEvent::FocusWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 WorkerEvent::FleetLoaded {
                     mut snapshots,
                     is_final,
+                    generation,
                 } => {
+                    if generation < self.state.fleet_generation {
+                        continue;
+                    }
+                    self.state.fleet_generation = generation;
                     if !is_final && !self.state.projects.is_empty() {
                         // Keep previously hydrated remote runs/visibility/secrets while re-fetching so rows never flash blank
                         for snap in &mut snapshots {
@@ -126,21 +141,35 @@ impl StratosApp {
                         }
                     }
                 }
-                WorkerEvent::FleetRemoteDone => {
+                WorkerEvent::FleetRemoteDone { generation } => {
+                    if generation < self.state.fleet_generation {
+                        continue;
+                    }
                     self.state.fleet_loading = false;
                     self.state.refreshing_paths.clear();
                     self.state.last_sync_at = Some(chrono::Utc::now());
                 }
-                WorkerEvent::ProjectLoaded(res) => match *res {
-                    Ok(snap) => {
-                        let is_selected = self.state.selected_project.as_ref() == Some(&snap.path);
-                        self.state.upsert_project(snap.clone());
-                        if is_selected && self.state.form.branch.is_empty() {
-                            self.state.form.sync_from_project(&snap);
-                        }
+                WorkerEvent::ProjectLoaded {
+                    path,
+                    result,
+                    generation,
+                } => {
+                    self.state.refreshing_paths.remove(&path);
+                    if generation < self.state.fleet_generation {
+                        continue;
                     }
-                    Err(e) => self.state.push_toast(Toast::error(format!("刷新失败：{e}"))),
-                },
+                    match *result {
+                        Ok(snap) => {
+                            let is_selected =
+                                self.state.selected_project.as_ref() == Some(&snap.path);
+                            self.state.upsert_project(snap.clone());
+                            if is_selected && self.state.form.branch.is_empty() {
+                                self.state.form.sync_from_project(&snap);
+                            }
+                        }
+                        Err(e) => self.state.push_toast(Toast::error(format!("刷新失败：{e}"))),
+                    }
+                }
                 WorkerEvent::LatestRunMetaLoaded {
                     project_path,
                     detail,
@@ -162,8 +191,8 @@ impl StratosApp {
                     }
                     self.state.latest_run_details.insert(project_path, detail);
                 }
-                WorkerEvent::DirectoryPicked { scan, path } => {
-                    if let Some(dir) = path {
+                WorkerEvent::DirectoryPicked { scan, outcome } => match outcome {
+                    PickOutcome::Picked(dir) => {
                         if scan {
                             self.state.fleet_loading = true;
                             self.worker.send(WorkerCmd::ScanDirectory(dir));
@@ -171,7 +200,15 @@ impl StratosApp {
                             self.worker.send(WorkerCmd::AddProject(dir));
                         }
                     }
-                }
+                    PickOutcome::Cancelled => {}
+                    PickOutcome::Unavailable => {
+                        self.state.manual_add_open = true;
+                        self.state.manual_is_scan = scan;
+                        self.state.push_toast(Toast::info(
+                            "未检测到系统目录选择弹窗，请直接输入或粘贴路径",
+                        ));
+                    }
+                },
                 WorkerEvent::PoolChanged { config, message } => {
                     self.state.config = *config;
                     self.state.projects.retain(|p| {
@@ -261,9 +298,13 @@ impl StratosApp {
                         }
                     }
                 }
-                WorkerEvent::RunDetailLoaded(res) => {
+                WorkerEvent::RunDetailLoaded { run_id, result } => {
+                    if self.state.selected_run_id != Some(run_id) {
+                        continue;
+                    }
                     self.state.run_detail_loading = false;
-                    match *res {
+                    self.state.log_filter_cache.clear();
+                    match *result {
                         Ok(detail) => self.state.run_detail = Some(detail),
                         Err(e) => self.state.push_toast(Toast::error(format!("读取日志失败：{e}"))),
                     }
@@ -284,16 +325,63 @@ impl StratosApp {
                         Err(e) => self.state.push_toast(Toast::error(format!("产物拉取失败：{e}"))),
                     }
                 }
-                WorkerEvent::ArtifactsIndexUpdated(bundles) => {
-                    self.state.artifact_bundles = bundles;
+                WorkerEvent::ArtifactsIndexUpdated { seq, bundles } => {
+                    if seq < self.state.artifacts_index_seq {
+                        continue;
+                    }
+                    self.state.artifacts_index_seq = seq;
+                    let prev_top = self.state.artifact_bundles.first().map(|b| b.id.clone());
+                    let was_following_latest = self.state.selected_bundle_id.is_none()
+                        || self.state.selected_bundle_id == prev_top;
+                    self.state.set_artifact_bundles(bundles);
+                    let new_top = self.state.artifact_bundles.first().map(|b| b.id.clone());
                     if let Some(sel) = &self.state.selected_bundle_id {
                         if !self.state.artifact_bundles.iter().any(|b| &b.id == sel) {
                             self.state.selected_bundle_id = None;
+                            self.state.selected_bundle_detail = None;
+                            self.state.bundle_detail_loading = false;
+                            self.state.bundle_detail_error = None;
                         }
                     }
-                    if self.state.selected_bundle_id.is_none() {
-                        if let Some(first) = self.state.artifact_bundles.first() {
-                            self.state.select_artifact_bundle(first.id.clone());
+                    if (was_following_latest && new_top != prev_top)
+                        || self.state.selected_bundle_id.is_none()
+                    {
+                        if let Some(id) = new_top {
+                            self.state.select_artifact_bundle(id);
+                        }
+                    } else if let Some(sel) = self.state.selected_bundle_id.clone() {
+                        self.state.bundle_detail_error = None;
+                        if self.state.is_viewing_artifacts() {
+                            self.state.bundle_detail_seq =
+                                self.state.bundle_detail_seq.wrapping_add(1);
+                            let seq = self.state.bundle_detail_seq;
+                            self.state.bundle_detail_loading = true;
+                            self.worker.send(WorkerCmd::LoadBundleDetail { id: sel, seq });
+                        } else {
+                            self.state.selected_bundle_detail = None;
+                            self.state.bundle_detail_loading = false;
+                        }
+                    }
+                }
+                WorkerEvent::BundleDetailLoaded { id, seq, result } => {
+                    if seq == self.state.bundle_detail_seq
+                        && self.state.selected_bundle_id.as_deref() == Some(id.as_str())
+                    {
+                        self.state.bundle_detail_loading = false;
+                        match *result {
+                            Ok(Some(detail)) => {
+                                self.state.bundle_detail_error = None;
+                                self.state.selected_bundle_detail = Some(detail);
+                            }
+                            Ok(None) => {
+                                self.state.selected_bundle_detail = None;
+                                self.state.bundle_detail_error =
+                                    Some((id, "未找到该产物包的明细文件".to_owned()));
+                            }
+                            Err(err) => {
+                                self.state.selected_bundle_detail = None;
+                                self.state.bundle_detail_error = Some((id, err));
+                            }
                         }
                     }
                 }
@@ -307,6 +395,7 @@ impl StratosApp {
                 WorkerEvent::TextPreviewLoaded { path, result } => {
                     if self.state.selected_preview_file.as_ref() == Some(&path) {
                         self.state.text_preview_loading = false;
+                        self.state.text_filter_cache.clear();
                         match *result {
                             Ok(preview) => {
                                 self.state.text_preview_error = None;
@@ -324,6 +413,9 @@ impl StratosApp {
                     thumb,
                     result,
                 } => {
+                    if !thumb && self.state.lightbox.is_none() {
+                        continue;
+                    }
                     let cache = if thumb {
                         &mut self.state.thumbs
                     } else {
@@ -379,6 +471,14 @@ impl StratosApp {
                         self.state.selected_project = None;
                     }
                     self.worker.send(WorkerCmd::RemoveProject(path));
+                }
+                UiAction::TogglePinProject(path) => {
+                    if let Some(entry) =
+                        self.state.config.projects.iter_mut().find(|e| e.path == path)
+                    {
+                        entry.pinned = !entry.pinned;
+                    }
+                    self.worker.send(WorkerCmd::TogglePinProject(path));
                 }
                 UiAction::PreviewOnboard(req) | UiAction::ApplyOnboard(req) => {
                     self.state.onboard_busy = true;
@@ -448,16 +548,25 @@ impl StratosApp {
                     dir,
                     run_id,
                     artifact,
+                    force,
                 } => {
                     self.state.pull_busy = true;
                     self.worker.send(WorkerCmd::PullArtifacts {
                         dir,
                         run_id,
                         artifact,
+                        force,
                     });
                 }
                 UiAction::RefreshArtifacts => {
                     self.worker.send(WorkerCmd::RefreshArtifacts);
+                }
+                UiAction::LoadBundleDetail(id) => {
+                    self.state.bundle_detail_seq = self.state.bundle_detail_seq.wrapping_add(1);
+                    let seq = self.state.bundle_detail_seq;
+                    self.state.bundle_detail_loading = true;
+                    self.state.bundle_detail_error = None;
+                    self.worker.send(WorkerCmd::LoadBundleDetail { id, seq });
                 }
                 UiAction::PruneArtifacts => {
                     self.worker.send(WorkerCmd::PruneArtifacts);
@@ -872,6 +981,24 @@ impl eframe::App for StratosApp {
         inspector::show_lightbox(ctx, &mut self.state, p, &mut actions);
         self.show_drag_overlay(ctx);
         self.show_toasts(ctx);
+
+        if self.state.is_viewing_artifacts() && !self.state.bundle_detail_loading {
+            if let Some(id) = self.state.selected_bundle_id.as_deref() {
+                let already_loaded = self
+                    .state
+                    .selected_bundle_detail
+                    .as_ref()
+                    .is_some_and(|d| d.id == id);
+                let has_error = self
+                    .state
+                    .bundle_detail_error
+                    .as_ref()
+                    .is_some_and(|(eid, _)| eid == id);
+                if !already_loaded && !has_error {
+                    actions.push(UiAction::LoadBundleDetail(id.to_owned()));
+                }
+            }
+        }
 
         if !actions.is_empty() {
             self.handle_actions(ctx, actions);

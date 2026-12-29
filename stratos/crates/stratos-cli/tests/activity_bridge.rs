@@ -256,9 +256,15 @@ esac
     let history = fs::read(&events)?;
     let all = run_json(cli(&root, &project)?.args(["artifacts", "list", "--all", "--json"]))?;
     assert_eq!(all, indexed);
+    assert_eq!(indexed[0]["files"], serde_json::json!([]));
+    let full = run_json(
+        cli(&root, &project)?.args(["artifacts", "list", "--all", "--full", "--json"]),
+    )?;
+    assert_eq!(full[0]["files"].as_array().unwrap().len(), 2);
     let selected =
         run_json(cli(&root, &project)?.args(["artifacts", "show", "--run-id", "42", "--json"]))?;
-    assert_eq!(selected, indexed[0]);
+    assert_eq!(selected, full[0]);
+    assert_eq!(selected["id"], indexed[0]["id"]);
     assert_eq!(selected["workflow"], "Example CI");
     assert_eq!(selected["repo_slug"], "example/fixture");
     let preview = run_json(
@@ -269,6 +275,32 @@ esac
     assert_eq!(preview["is_pretty_json"], true);
     assert_eq!(preview["kind"], "ReportJson");
     assert_eq!(fs::read(events)?, history);
+    // Idempotent managed-vault pull returns cached result even when download fails, while --force re-downloads.
+    let idempotent = run_json(
+        cli(&root, &project)?
+            .env("MOCK_PULL", "yes")
+            .env("MOCK_PULL_FAIL", "yes")
+            .args(["pull", "--json"]),
+    )?;
+    assert_eq!(idempotent["out_dir"], pulled["out_dir"]);
+    assert_eq!(idempotent["files"].as_array().unwrap().len(), 2);
+    let forced_fail = cli(&root, &project)?
+        .env("MOCK_PULL", "yes")
+        .env("MOCK_PULL_FAIL", "yes")
+        .args(["pull", "--force", "--json"])
+        .output()?;
+    assert!(!forced_fail.status.success());
+    // Original vault files must remain intact after failed --force staging download.
+    assert!(vault.join("hub-cpp-stats.json").is_file());
+    let forced_ok = run_json(
+        cli(&root, &project)?
+            .env("MOCK_PULL", "yes")
+            .args(["pull", "--force", "--json"]),
+    )?;
+    assert_eq!(forced_ok["out_dir"], pulled["out_dir"]);
+    let indexed: Value = serde_json::from_slice(&fs::read(&index_path)?)?;
+    assert_eq!(indexed.as_array().unwrap().len(), 1);
+    assert_eq!(indexed[0]["files"], serde_json::json!([]));
 
     let manual_project = root.join("manual-project");
     let manual = root.join("manual-artifacts");
@@ -317,9 +349,16 @@ esac
     fs::create_dir(&nested)?;
     let local = run_json(cli(&root, &nested)?.args(["artifacts", "list", "--json"]))?;
     assert_eq!(local, indexed);
-    let filtered = run_json(
+    let filtered_summary = run_json(
         cli(&root, &root)?
             .args(["artifacts", "list", "--json", "--dir"])
+            .arg(&manual_project),
+    )?;
+    assert_eq!(filtered_summary[0]["id"], registered["id"]);
+    assert_eq!(filtered_summary[0]["files"], serde_json::json!([]));
+    let filtered = run_json(
+        cli(&root, &root)?
+            .args(["artifacts", "list", "--full", "--json", "--dir"])
             .arg(&manual_project),
     )?;
     assert_eq!(filtered, serde_json::json!([registered]));

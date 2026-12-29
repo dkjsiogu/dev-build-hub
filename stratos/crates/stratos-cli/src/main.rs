@@ -59,6 +59,8 @@ enum Action {
         tasks: Option<String>,
         #[arg(long)]
         project_path: Option<String>,
+        #[arg(long, value_name = "OWNER/REPO")]
+        hub_repo: Option<String>,
     },
     /// Dispatch an existing hub workflow.
     Run {
@@ -99,6 +101,9 @@ enum Action {
         artifact: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Re-download and atomically replace even if already cached in the vault.
+        #[arg(long)]
+        force: bool,
     },
     /// Browse and maintain the local artifact index.
     Artifacts {
@@ -152,6 +157,9 @@ enum ArtifactsAction {
         project: ProjectArgs,
         #[arg(long, conflicts_with = "dir")]
         all: bool,
+        /// Include full file lists and headless check details from sidecar files.
+        #[arg(long)]
+        full: bool,
     },
     /// Show the files and metadata for a project's latest or selected run.
     Show {
@@ -227,11 +235,19 @@ struct RemoteArgs {
     push: bool,
     #[arg(long)]
     watch: bool,
-    #[arg(long, value_name = "DIR")]
-    pull: Option<PathBuf>,
+    #[arg(long, num_args = 0..=1, value_name = "DIR")]
+    pull: Option<Option<PathBuf>>,
 }
 
 impl RemoteArgs {
+    fn pull_target(&self) -> (Option<PathBuf>, bool) {
+        match &self.pull {
+            None => (None, false),
+            Some(None) => (None, true),
+            Some(Some(dir)) => (Some(dir.clone()), false),
+        }
+    }
+
     fn dispatch_request(
         &self,
         workflow: Option<String>,
@@ -239,6 +255,7 @@ impl RemoteArgs {
         warm: bool,
         inputs: Vec<(String, String)>,
     ) -> DispatchRequest {
+        let (pull_dir, pull_to_vault) = self.pull_target();
         DispatchRequest {
             dir: self.project.dir().into(),
             workflow,
@@ -248,7 +265,8 @@ impl RemoteArgs {
             push_first: self.push,
             inputs,
             watch: self.watch,
-            pull_dir: self.pull.clone(),
+            pull_dir,
+            pull_to_vault,
         }
     }
 
@@ -541,7 +559,7 @@ fn artifacts(
     invocation: &mut telemetry::Invocation,
 ) -> Result<()> {
     match command {
-        ArtifactsAction::List { project, all } => {
+        ArtifactsAction::List { project, all, full } => {
             let filter = if all {
                 None
             } else {
@@ -550,7 +568,11 @@ fn artifacts(
                     .clone()
                     .or_else(|| activity::project_root(project.dir()))
             };
-            let bundles = engine.list_artifact_bundles(filter.as_deref());
+            let bundles = if full {
+                engine.list_artifact_bundles_full(filter.as_deref())?
+            } else {
+                engine.try_list_artifact_bundles(filter.as_deref())?
+            };
             if project.json {
                 print_json(&bundles)?;
             } else if bundles.is_empty() {
@@ -570,11 +592,14 @@ fn artifacts(
             }
         }
         ArtifactsAction::Show { project, run_id } => {
-            let bundle = engine
-                .list_artifact_bundles(Some(project.dir()))
+            let summary = engine
+                .try_list_artifact_bundles(Some(project.dir()))?
                 .into_iter()
                 .find(|bundle| run_id.is_none_or(|id| bundle.run_id == id))
                 .context("No matching artifact bundle found for this project")?;
+            let bundle = engine
+                .load_artifact_bundle(&summary.id)?
+                .unwrap_or(summary);
             if project.json {
                 print_json(&bundle)?;
             } else {
@@ -777,9 +802,37 @@ async fn run(action: Option<Action>) -> Result<u8> {
         }
     };
     let mut activity = telemetry::Invocation::start(&action);
-    let result = run_action(action, &mut activity).await;
+    let result = tokio::select! {
+        res = run_action(action, &mut activity) => res,
+        _ = shutdown_signal() => {
+            activity.cancel();
+            return Ok(130);
+        }
+    };
     activity.finish(matches!(result, Ok(0)));
     result
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(sig) = term.as_mut() {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Result<u8> {
@@ -837,6 +890,7 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
             dry_run,
             tasks,
             project_path,
+            hub_repo,
         } => {
             let result = engine
                 .onboard(OnboardRequest {
@@ -849,6 +903,7 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
                     dry_run,
                     tasks,
                     project_path,
+                    hub_repo,
                 })
                 .await?;
             activity.update(|op| {
@@ -914,6 +969,7 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
             props,
             artifact,
         } => {
+            let (pull_dir, pull_to_vault) = remote.pull_target();
             let request = HeadlessRequest {
                 dir: remote.project.dir().into(),
                 scenarios: scenarios
@@ -925,7 +981,8 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
                 artifact_name: artifact,
                 push_first: remote.push,
                 watch: remote.watch,
-                pull_dir: remote.pull.clone(),
+                pull_dir,
+                pull_to_vault,
             };
             let result = engine
                 .headless_verify(request, remote.progress(activity))
@@ -938,17 +995,22 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
             run_id,
             artifact,
             out,
+            force,
         } => {
             let run_id = match run_id {
                 Some(id) => id,
-                None => engine.latest_run_id(project.dir(), true).await?,
+                None => {
+                    let slug = engine.repo_slug(project.dir()).await?;
+                    activity.update(|op| op.repo_slug = Some(slug.clone()));
+                    engine.latest_run_id_for_slug(&slug, true).await?
+                }
             };
             let out = match out {
                 Some(out) => out,
                 None => engine.default_pull_dir(project.dir(), run_id)?,
             };
             let result = engine
-                .pull_artifacts(project.dir(), Some(run_id), artifact.as_deref(), &out)
+                .pull_artifacts_force(project.dir(), Some(run_id), artifact.as_deref(), &out, force)
                 .await?;
             activity.update(|op| {
                 op.run_id = Some(run_id);
@@ -984,7 +1046,7 @@ async fn run_action(action: Action, activity: &mut telemetry::Invocation) -> Res
             activity.update(|op| op.repo_slug = Some(slug.clone()));
             let id = match run_id {
                 Some(id) => id,
-                None => engine.latest_run_id(project.dir(), true).await?,
+                None => engine.latest_run_id_for_slug(&slug, true).await?,
             };
             let mut detail = engine.fetch_run_detail(&slug, id, true).await?;
             detail.apply_log_tail(tail, full);
@@ -1189,5 +1251,55 @@ mod tests {
             parse_input("key=a=b").unwrap(),
             ("key".into(), "a=b".into())
         );
+    }
+
+    #[test]
+    fn parses_valueless_and_valued_pull_and_force_and_full_flags() {
+        let cli = Cli::try_parse_from(["stratos", "release", "--watch", "--pull"]).unwrap();
+        if let Some(Action::Release { remote }) = cli.command {
+            let (dir, vault) = remote.pull_target();
+            assert_eq!(dir, None);
+            assert!(vault);
+        } else {
+            panic!("expected Release");
+        }
+        let cli =
+            Cli::try_parse_from(["stratos", "run", "--pull", "/tmp/out", "--watch"]).unwrap();
+        if let Some(Action::Run { remote, .. }) = cli.command {
+            let (dir, vault) = remote.pull_target();
+            assert_eq!(dir, Some(PathBuf::from("/tmp/out")));
+            assert!(!vault);
+        } else {
+            panic!("expected Run");
+        }
+        let cli = Cli::try_parse_from(["stratos", "pull", "--force"]).unwrap();
+        assert!(matches!(cli.command, Some(Action::Pull { force: true, .. })));
+        let cli = Cli::try_parse_from(["stratos", "artifacts", "list", "--all", "--full"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Action::Artifacts {
+                command: ArtifactsAction::List {
+                    all: true,
+                    full: true,
+                    ..
+                }
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "stratos",
+            "onboard",
+            "--hub-repo",
+            "my-org/my-hub",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Action::Onboard {
+                hub_repo: Some(ref slug),
+                dry_run: true,
+                ..
+            }) if slug == "my-org/my-hub"
+        ));
     }
 }

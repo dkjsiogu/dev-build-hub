@@ -12,7 +12,7 @@ use crate::widgets::{
     text_button, Icon,
 };
 use egui::{Align, Layout, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
-use stratos_core::model::{ProjectSnapshot, RunStatus};
+use stratos_core::model::RunStatus;
 
 pub fn show_fleet_page(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &mut Vec<UiAction>) {
     if state.projects.is_empty() {
@@ -71,10 +71,18 @@ pub fn show_fleet_page(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &
                 ui.add_space(10.0);
 
                 let q = state.search.trim().to_lowercase();
-                let filtered: Vec<ProjectSnapshot> = state
+                let pinned_paths: std::collections::HashSet<&std::path::Path> = state
+                    .config
                     .projects
                     .iter()
-                    .filter(|pr| {
+                    .filter(|e| e.pinned)
+                    .map(|e| e.path.as_path())
+                    .collect();
+                let mut filtered_indices: Vec<usize> = state
+                    .projects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pr)| {
                         q.is_empty()
                             || pr.name.to_lowercase().contains(&q)
                             || pr.toolchain.summary.to_lowercase().contains(&q)
@@ -86,8 +94,11 @@ pub fn show_fleet_page(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &
                                 .to_lowercase()
                                 .contains(&q)
                     })
-                    .cloned()
+                    .map(|(idx, _)| idx)
                     .collect();
+                filtered_indices.sort_by_key(|&idx| {
+                    !pinned_paths.contains(state.projects[idx].path.as_path())
+                });
 
                 let mut pick: Option<std::path::PathBuf> = None;
 
@@ -95,7 +106,9 @@ pub fn show_fleet_page(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &
                     .id_salt("fog_projects_sidebar")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for (idx, proj) in filtered.iter().enumerate() {
+                        for (pos, &idx) in filtered_indices.iter().enumerate() {
+                            let proj = &state.projects[idx];
+                            let is_pinned = pinned_paths.contains(proj.path.as_path());
                             let selected = state.selected_project.as_ref() == Some(&proj.path);
                             let is_agent_active = state
                                 .agent_active_ops
@@ -128,11 +141,18 @@ pub fn show_fleet_page(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &
                             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
                                 ui.horizontal(|ui| {
                                     status_dot(ui, dot_col, is_running);
-                                    ui.label(
-                                        RichText::new(&proj.name)
-                                            .size(14.0)
-                                            .color(if selected { p.ink } else { p.sub }),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&proj.name)
+                                                .size(14.0)
+                                                .color(if selected { p.ink } else { p.sub }),
+                                        )
+                                        .truncate(),
                                     );
+                                    if is_pinned {
+                                        ui.add_space(2.0);
+                                        ui.label(RichText::new("置顶").size(10.5).color(p.dim));
+                                    }
                                 });
                                 let mut sub = ecosystem_label(proj.ecosystem).to_owned();
                                 if let Some(br) = &proj.git.branch {
@@ -145,7 +165,7 @@ pub fn show_fleet_page(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &
                             if resp.clicked() {
                                 pick = Some(proj.path.clone());
                             }
-                            if idx + 1 < filtered.len() {
+                            if pos + 1 < filtered_indices.len() {
                                 hairline_h(ui, p);
                             }
                         }

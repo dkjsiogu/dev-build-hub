@@ -26,7 +26,15 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HUB_ROOT="$(cd "$HERE/.." && pwd)"
-HUB_REPO="dkjsiogu/dev-build-hub"
+DEFAULT_HUB_REPO="dkjsiogu/dev-build-hub"
+HUB_REPO="$(git -C "$HUB_ROOT" remote get-url origin 2>/dev/null | sed -E 's|.*github\.com[:/]||; s|\.git$||' || true)"
+if [[ ! "$HUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  HUB_REPO="$DEFAULT_HUB_REPO"
+fi
+HUB_REPO_LINE=""
+if [[ "$HUB_REPO" != "$DEFAULT_HUB_REPO" ]]; then
+  HUB_REPO_LINE="      hub-repository: '${HUB_REPO}'"$'\n'
+fi
 
 TARGET_DIR=""; TARGET_REPO=""; KIND=""; TASKS="assemble"; JAVA_VER="21"; SCOPE=""; PROJECT_PATH="."
 SECRETS_FROM="$HUB_ROOT/.env.local"; DO_SECRETS=1; DO_COMMIT=0; DRY=0
@@ -60,7 +68,39 @@ say()  { printf '\033[36m[onboard]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m  ✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m  !\033[0m %s\n' "$*"; }
 die()  { printf '\033[31m[onboard]\033[0m %s\n' "$*" >&2; exit 1; }
-run()  { if [[ $DRY -eq 1 ]]; then echo "  [dry-run] $*"; else eval "$@"; fi; }
+run() { if [[ $DRY -eq 1 ]]; then echo "  [dry-run] $*"; else "$@"; fi; }
+
+check_yaml_scalar() {
+  local label="$1" val="$2"
+  if [[ "$val" == *"'"* || "$val" == *'${{'* || "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    die "${label} 包含不安全的 YAML 字符"
+  fi
+}
+
+# 仅做字面量 KEY=VALUE 解析，禁止 shell source/eval 执行凭证文件
+read_env_file() {
+  local file="$1" line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*($|#) ]] && continue
+    line="${line#export }"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    if [[ ( "$val" == \'*\' ) || ( "$val" == \"*\" ) ]]; then
+      val="${val:1:${#val}-2}"
+    else
+      val="${val%% #*}"
+    fi
+    case "$key" in
+      R2_ENDPOINT|R2_BUCKET|R2_ACCESS_KEY_ID|R2_SECRET_ACCESS_KEY|CACHE_TOKEN|MC_HUB_CC_KEY)
+        printf -v "$key" '%s' "$val"
+        ;;
+    esac
+  done <"$file"
+}
 
 # ---------------------------------------------------------------- 定位目标仓库
 if [[ -n "$TARGET_REPO" && -z "$TARGET_DIR" ]]; then
@@ -87,6 +127,11 @@ fi
 
 REPO_SLUG="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null | sed 's|.*github.com[:/]||; s|\.git$||')"
 PROJECT_NAME="$(basename "$TARGET_DIR")"
+check_yaml_scalar "项目名称" "$PROJECT_NAME"
+check_yaml_scalar "project-path" "$PROJECT_PATH"
+check_yaml_scalar "tasks" "$TASKS"
+check_yaml_scalar "scope" "$SCOPE"
+check_yaml_scalar "headless-prefix" "$HEADLESS_PREFIX"
 WF_DIR="$TARGET_DIR/.github/workflows"
 GENERATED=()
 
@@ -110,20 +155,23 @@ say "目标项目：$PROJECT_NAME${REPO_SLUG:+ （$REPO_SLUG）}  |  识别类�
 # ---------------------------------------------------------------- ① 按项目类型生成 workflow
 case "$KIND" in
   mc)
+    BUILD_GRADLE="$SCAN_DIR/build.gradle"
+    [[ -f "$BUILD_GRADLE" ]] || BUILD_GRADLE="$SCAN_DIR/build.gradle.kts"
     mc="$(grep -hE '^(minecraft_version|mc_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
     gw="$(grep -h 'distributionUrl' "$SCAN_DIR/gradle/wrapper/gradle-wrapper.properties" 2>/dev/null | sed -E 's/.*gradle-([0-9.]+)-.*/\1/')"
-    if grep -q 'net.neoforged' "$SCAN_DIR/build.gradle" 2>/dev/null; then
+    if grep -q 'net.neoforged' "$BUILD_GRADLE" 2>/dev/null; then
       loader="neoforge"; lver="$(grep -hE '^(neo_version|neoforge_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
-    elif grep -q 'fabric-loom' "$SCAN_DIR/build.gradle" 2>/dev/null; then
+    elif grep -q 'fabric-loom' "$BUILD_GRADLE" 2>/dev/null; then
       loader="fabric"; lver="$(grep -hE '^(loader_version|fabric_loader_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
-    elif grep -qE 'net\.minecraftforge|forgegradle' "$SCAN_DIR/build.gradle" 2>/dev/null; then
+    elif grep -qE 'net\.minecraftforge|forgegradle' "$BUILD_GRADLE" 2>/dev/null; then
       loader="forge"; lver="$(grep -hE '^(forge_version|minecraftforge_version)=' "$SCAN_DIR/gradle.properties" 2>/dev/null | head -1 | cut -d= -f2)"
     else
       loader="unknown"; lver=""
     fi
-    toolchain_java="$(grep -hE 'languageVersion *= *JavaLanguageVersion\.of\(([0-9]+)\)' "$SCAN_DIR/build.gradle" 2>/dev/null | head -1 | grep -oE '[0-9]+' | head -1)"
+    toolchain_java="$(grep -hE 'JavaLanguageVersion\.of\(([0-9]+)\)|jvmToolchain\(([0-9]+)\)' "$BUILD_GRADLE" 2>/dev/null | head -1 | grep -oE '[0-9]+' | head -1)"
     JAVA_VER="${toolchain_java:-$JAVA_VER}"
     SCOPE="${SCOPE:-mc${mc:-x}-${loader}${lver}}"
+    check_yaml_scalar "cache-scope" "$SCOPE"
 
     find_jdk() {
       local want="$1" d ver
@@ -144,13 +192,12 @@ case "$KIND" in
     printf '  %-14s %s\n' "预热包指纹" "$FP" "cache-scope" "$SCOPE"
 
     if [[ -f "$SECRETS_FROM" ]]; then
-      # shellcheck disable=SC1090
-      set -a; . "$SECRETS_FROM"; set +a
-      if [[ -n "${R2_ENDPOINT:-}" && -n "${R2_BUCKET:-}" ]]; then
+      read_env_file "$SECRETS_FROM"
+      if [[ -n "${R2_ENDPOINT:-}" && -n "${R2_BUCKET:-}" && -n "${R2_ACCESS_KEY_ID:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" ]]; then
         EMPTY=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
         code="$(curl -s -I -o /dev/null -w '%{http_code}' --aws-sigv4 'aws:amz:auto:s3' \
-          --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" -H "x-amz-content-sha256: $EMPTY" \
-          "$R2_ENDPOINT/$R2_BUCKET/pack/warmpack-${FP}.tar.zst" 2>/dev/null || echo 000)"
+          --user "${R2_ACCESS_KEY_ID}:${R2_SECRET_ACCESS_KEY}" -H "x-amz-content-sha256: $EMPTY" \
+          "${R2_ENDPOINT}/${R2_BUCKET}/pack/warmpack-${FP}.tar.zst" 2>/dev/null || echo 000)"
         [[ "$code" == "200" ]] && ok "R2 已有指纹 ${FP} 预热包 ⇒ 接入即温启动" \
           || warn "R2 未命中指纹 ${FP}（HTTP $code）⇒ 先跑一次预热工作流"
       fi
@@ -174,7 +221,7 @@ jobs:
   build:
     uses: ${HUB_REPO}/.github/workflows/reusable-build.yml@v1
     with:
-      gradle-tasks: '$TASKS'
+${HUB_REPO_LINE}      gradle-tasks: '$TASKS'
       java-version: '$JAVA_VER'
       cache-scope: '$SCOPE'
       project-path: '$PROJECT_PATH'
@@ -198,7 +245,7 @@ jobs:
   warm:
     uses: ${HUB_REPO}/.github/workflows/reusable-warm-cache.yml@v1
     with:
-      warm-tasks: 'classes'
+${HUB_REPO_LINE}      warm-tasks: 'classes'
       java-version: '$JAVA_VER'
       cache-scope: '$SCOPE'
       project-path: '$PROJECT_PATH'
@@ -240,7 +287,7 @@ jobs:
   headless:
     uses: ${HUB_REPO}/.github/workflows/reusable-headless.yml@v1
     with:
-      scenarios: \${{ inputs.scenarios }}
+${HUB_REPO_LINE}      scenarios: \${{ inputs.scenarios }}
       scenario-prop-prefix: '${HEADLESS_PREFIX}'
       props: \${{ inputs.props }}
       java-version: '$JAVA_VER'
@@ -283,7 +330,7 @@ jobs:
   rust:
     uses: ${HUB_REPO}/.github/workflows/reusable-rust.yml@v1
     with:
-      project-path: '$PROJECT_PATH'
+${HUB_REPO_LINE}      project-path: '$PROJECT_PATH'
       toolchain: 'stable'
       apt-packages: '$apt_deps'
       cargo-commands: |
@@ -326,7 +373,7 @@ jobs:
   cpp:
     uses: ${HUB_REPO}/.github/workflows/reusable-cpp.yml@v1
     with:
-      project-path: '$PROJECT_PATH'
+${HUB_REPO_LINE}      project-path: '$PROJECT_PATH'
       build-type: 'Release'
       apt-packages: '$apt_deps'
       cmake-args: '$extra_cmake'
@@ -350,8 +397,7 @@ if [[ $DO_SECRETS -eq 1 ]]; then
     warn "找不到凭证文件 $SECRETS_FROM ⇒ 跳过 secret（可用 --secrets-from 指定）"
   else
     say "写入 R2 secrets → $REPO_SLUG"
-    # shellcheck disable=SC1090
-    set -a; . "$SECRETS_FROM"; set +a
+    read_env_file "$SECRETS_FROM"
     set_secret() {
       local name="$1" val="${2:-}"
       [[ -n "$val" ]] || { warn "跳过 $name（本机凭证文件里没有）"; return 0; }
@@ -364,8 +410,12 @@ if [[ $DO_SECRETS -eq 1 ]]; then
     set_secret HUB_S3_KEY_ID   "${R2_ACCESS_KEY_ID:-}"
     set_secret HUB_S3_SECRET   "${R2_SECRET_ACCESS_KEY:-}"
     if [[ "$KIND" == "mc" ]]; then
-      set_secret MC_HUB_CACHE_USER "${CACHE_TOKEN%%:*}"
-      set_secret MC_HUB_CACHE_PASS "${CACHE_TOKEN#*:}"
+      if [[ "${CACHE_TOKEN:-}" == *:* ]]; then
+        set_secret MC_HUB_CACHE_USER "${CACHE_TOKEN%%:*}"
+        set_secret MC_HUB_CACHE_PASS "${CACHE_TOKEN#*:}"
+      else
+        warn "跳过 MC_HUB_CACHE_USER/PASS（缺少 user:pass 格式的 CACHE_TOKEN）"
+      fi
       set_secret MC_HUB_CC_KEY     "${MC_HUB_CC_KEY:-}"
     fi
   fi
@@ -376,9 +426,9 @@ fi
 # ---------------------------------------------------------------- ③ 提交（可选）
 if [[ $DO_COMMIT -eq 1 ]]; then
   say "提交并推送"
-  run "git -C '$TARGET_DIR' add ${GENERATED[*]}"
-  run "git -C '$TARGET_DIR' -c user.name=dkjsiogu -c user.email=dkjsiogu@users.noreply.github.com commit -q -m 'ci: 接入 dev-build-hub（$KIND）'"
-  if [[ -n "$BRANCH" ]]; then run "git -C '$TARGET_DIR' push -u origin HEAD:$BRANCH"; else run "git -C '$TARGET_DIR' push"; fi
+  run git -C "$TARGET_DIR" add -- "${GENERATED[@]}"
+  run git -C "$TARGET_DIR" commit -q -m "ci: 接入 dev-build-hub（$KIND）"
+  if [[ -n "$BRANCH" ]]; then run git -C "$TARGET_DIR" push -u origin "HEAD:$BRANCH"; else run git -C "$TARGET_DIR" push; fi
   ok "已推送"
 else
   say "文件已就位但**未提交**（review 后提交）：

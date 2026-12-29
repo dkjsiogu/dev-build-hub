@@ -10,6 +10,17 @@ pub(crate) struct Invocation {
     op: Option<ActiveAgentOp>,
     active: bool,
     info: bool,
+    finished: bool,
+}
+
+impl Drop for Invocation {
+    fn drop(&mut self) {
+        if !self.finished && self.active {
+            if let Some(op) = &self.op {
+                activity::remove_active_op(&op.op_id);
+            }
+        }
+    }
 }
 
 impl Invocation {
@@ -37,6 +48,7 @@ impl Invocation {
                     op: None,
                     active: false,
                     info: false,
+                    finished: true,
                 }
             }
         };
@@ -109,11 +121,14 @@ impl Invocation {
         }
         if active {
             activity::upsert_active_op(op.clone());
+        } else {
+            activity::prune_stale_ops();
         }
         Self {
             op: Some(op),
             active,
             info,
+            finished: false,
         }
     }
 
@@ -156,8 +171,21 @@ impl Invocation {
         });
     }
 
-    pub(crate) fn finish(self, success: bool) {
-        let Some(op) = self.op else { return };
+    pub(crate) fn cancel(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if self.active {
+            if let Some(op) = &self.op {
+                activity::remove_active_op(&op.op_id);
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self, success: bool) {
+        self.finished = true;
+        let Some(op) = self.op.take() else { return };
         let now = Utc::now();
         let phase = if !success {
             AgentOpPhase::Failure

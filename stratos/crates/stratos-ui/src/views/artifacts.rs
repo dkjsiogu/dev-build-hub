@@ -17,9 +17,8 @@ use egui::{
     Vec2, pos2, vec2,
 };
 use std::path::{Path, PathBuf};
-use stratos_core::{
-    config,
-    model::{ArtifactBundle, ArtifactFileEntry, ArtifactFileKind},
+use stratos_core::model::{
+    ArtifactBundle, ArtifactFileEntry, ArtifactFileKind, HeadlessReport,
 };
 
 const TEXT_PREVIEW_CAP: usize = 256 * 1024;
@@ -112,66 +111,109 @@ pub fn show_artifacts_page(
 
             ui.add_space(10.0);
 
-            // 项目筛选芯片（去重保序）
-            let mut project_choices: Vec<(PathBuf, String)> = Vec::new();
-            for b in &state.artifact_bundles {
-                if !project_choices
+            ui.add(
+                egui::TextEdit::singleline(&mut state.bundle_list_search)
+                    .hint_text("#运行号 / 项目 / 工作流…")
+                    .desired_width(list_w),
+            );
+            ui.add_space(8.0);
+
+            // 项目筛选芯片（去重保序，零 clone，直接 == 比较规范路径）
+            let mut project_choice_indices: Vec<usize> = Vec::new();
+            for (idx, b) in state.artifact_bundles.iter().enumerate() {
+                if !project_choice_indices
                     .iter()
-                    .any(|(path, _)| config::same_path(path, &b.project_path))
+                    .any(|&i| state.artifact_bundles[i].project_path == b.project_path)
                 {
-                    project_choices.push((b.project_path.clone(), b.project_name.clone()));
+                    project_choice_indices.push(idx);
                 }
             }
-            if project_choices.len() > 1 {
+            if project_choice_indices.len() > 1 {
+                let mut next_filter: Option<Option<PathBuf>> = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
                     let all_active = state.artifact_project_filter.is_none();
                     if filter_pill(ui, p, "全部", all_active).clicked() {
-                        state.artifact_project_filter = None;
+                        next_filter = Some(None);
                     }
-                    for (path, name) in &project_choices {
+                    for &choice_idx in &project_choice_indices {
+                        let b = &state.artifact_bundles[choice_idx];
                         let active = state
                             .artifact_project_filter
                             .as_deref()
-                            .is_some_and(|f| config::same_path(f, path));
-                        if filter_pill(ui, p, name, active).clicked() {
-                            state.artifact_project_filter = Some(path.clone());
+                            .is_some_and(|f| f == b.project_path);
+                        if filter_pill(ui, p, &b.project_name, active).clicked() {
+                            next_filter = Some(Some(b.project_path.clone()));
                         }
                     }
                 });
+                if let Some(f) = next_filter {
+                    state.artifact_project_filter = f;
+                }
                 ui.add_space(8.0);
             }
 
             hairline_h(ui, p);
             ui.add_space(4.0);
 
-            let filtered: Vec<ArtifactBundle> = state
+            let q = state.bundle_list_search.trim().to_lowercase();
+            let filtered_indices: Vec<usize> = state
                 .artifact_bundles
                 .iter()
-                .filter(|b| {
-                    state
+                .enumerate()
+                .filter(|(_, b)| {
+                    if !state
                         .artifact_project_filter
                         .as_deref()
-                        .is_none_or(|f| config::same_path(f, &b.project_path))
+                        .is_none_or(|f| f == b.project_path)
+                    {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let q_no_hash = q.strip_prefix('#').unwrap_or(&q);
+                    b.project_name.to_lowercase().contains(&q)
+                        || b.run_id.to_string().contains(q_no_hash)
+                        || b.workflow
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q)
+                        || b.branch
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q)
                 })
-                .cloned()
+                .map(|(idx, _)| idx)
                 .collect();
 
             if let Some(sel) = &state.selected_bundle_id {
-                if !filtered.iter().any(|b| &b.id == sel) {
-                    if let Some(first) = filtered.first() {
-                        picked_id = Some(first.id.clone());
+                if !filtered_indices
+                    .iter()
+                    .any(|&i| &state.artifact_bundles[i].id == sel)
+                {
+                    if let Some(&first_i) = filtered_indices.first() {
+                        picked_id = Some(state.artifact_bundles[first_i].id.clone());
                     }
                 }
-            } else if let Some(first) = filtered.first() {
-                picked_id = Some(first.id.clone());
+            } else if let Some(&first_i) = filtered_indices.first() {
+                picked_id = Some(state.artifact_bundles[first_i].id.clone());
+            }
+
+            if filtered_indices.is_empty() {
+                ui.add_space(16.0);
+                ui.label(RichText::new("没有匹配的产物包").size(12.5).color(p.dim));
+                return;
             }
 
             ScrollArea::vertical()
                 .id_salt("fog_artifact_bundles_list")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for (idx, bundle) in filtered.iter().enumerate() {
+                    for (pos, &bundle_idx) in filtered_indices.iter().enumerate() {
+                        let bundle = &state.artifact_bundles[bundle_idx];
                         let selected = state.selected_bundle_id.as_deref()
                             == Some(bundle.id.as_str())
                             || picked_id.as_deref() == Some(bundle.id.as_str());
@@ -250,7 +292,7 @@ pub fn show_artifacts_page(
                         if resp.clicked() {
                             picked_id = Some(bundle.id.clone());
                         }
-                        if idx + 1 < filtered.len() {
+                        if pos + 1 < filtered_indices.len() {
                             hairline_h(ui, p);
                         }
                     }
@@ -263,24 +305,43 @@ pub fn show_artifacts_page(
     }
 
     // ------------------------------------------------------------------
-    // 右侧：多格式产物直读画布
+    // 右侧：多格式产物直读画布（按需异步加载明细，零全量克隆）
     // ------------------------------------------------------------------
-    let active_bundle = state
-        .selected_bundle_id
-        .as_deref()
-        .and_then(|id| state.artifact_bundles.iter().find(|b| b.id == id))
-        .cloned();
-
     ui.allocate_new_ui(
         egui::UiBuilder::new()
             .max_rect(right_rect)
             .layout(Layout::top_down(Align::LEFT)),
         |ui| {
-            if let Some(bundle) = active_bundle {
-                show_bundle_reader(ui, state, &bundle, p, actions);
-            } else {
+            let Some(sel_id) = state.selected_bundle_id.clone() else {
                 ui.add_space(40.0);
                 ui.label(RichText::new("请选择左侧的一个产物包").size(13.5).color(p.dim));
+                return;
+            };
+
+            let detail_matches = state
+                .selected_bundle_detail
+                .as_ref()
+                .is_some_and(|d| d.id == sel_id);
+            if detail_matches {
+                if let Some(bundle) = state.selected_bundle_detail.take() {
+                    show_bundle_reader(ui, state, &bundle, p, actions);
+                    state.selected_bundle_detail = Some(bundle);
+                }
+            } else if let Some((eid, err)) = state.bundle_detail_error.clone() {
+                if eid == sel_id {
+                    ui.add_space(32.0);
+                    ui.label(RichText::new(format!("无法读取产物明细：{err}")).size(13.0).color(p.warn));
+                    ui.add_space(10.0);
+                    if secondary_button(ui, p, Some(Icon::Refresh), "重试", true).clicked() {
+                        state.bundle_detail_error = None;
+                    }
+                }
+            } else {
+                ui.add_space(32.0);
+                ui.horizontal(|ui| {
+                    status_dot(ui, p.accent, state.bundle_detail_loading);
+                    ui.label(RichText::new("正在读取产物明细…").size(13.5).color(p.sub));
+                });
             }
         },
     );
@@ -354,6 +415,7 @@ pub fn show_bundle_reader(
                     dir: bundle.project_path.clone(),
                     run_id: Some(bundle.run_id),
                     artifact: None,
+                    force: true,
                 });
             }
         },
@@ -372,15 +434,27 @@ pub fn show_bundle_reader(
             .size(12.5)
             .color(p.sub),
         );
-        if let Some(report) = &bundle.headless_report {
-            let passed = report.scenarios.iter().filter(|s| s.passed).count();
-            let total = report.scenarios.len();
-            let lbl = if total > 0 {
+        let summary_owned = bundle
+            .headless_summary
+            .as_ref()
+            .cloned()
+            .or_else(|| bundle.headless_report.as_ref().map(HeadlessReport::summary));
+        if let Some(summary) = summary_owned {
+            let lbl = if summary.checks_total > 0 {
                 format!(
-                    "MC 无头 {passed}/{total} {}",
-                    if report.overall_pass { "通过" } else { "未通过" }
+                    "MC 无头 {}/{} {}",
+                    summary.checks_passed,
+                    summary.checks_total,
+                    if summary.overall_pass { "通过" } else { "未通过" }
                 )
-            } else if report.overall_pass {
+            } else if summary.scenarios_total > 0 {
+                format!(
+                    "MC 无头 {}/{} {}",
+                    summary.scenarios_passed,
+                    summary.scenarios_total,
+                    if summary.overall_pass { "通过" } else { "未通过" }
+                )
+            } else if summary.overall_pass {
                 "MC 无头通过".to_owned()
             } else {
                 "MC 无头未通过".to_owned()
@@ -388,7 +462,7 @@ pub fn show_bundle_reader(
             ui.label(
                 RichText::new(lbl)
                     .size(12.5)
-                    .color(if report.overall_pass { p.ok } else { p.danger }),
+                    .color(if summary.overall_pass { p.ok } else { p.danger }),
             );
         }
         if let Some(cm) = &bundle.cache_metric {
@@ -429,6 +503,7 @@ pub fn show_bundle_reader(
                             dir: bundle.project_path.clone(),
                             run_id: Some(bundle.run_id),
                             artifact: None,
+                            force: true,
                         });
                     }
                 });
@@ -482,7 +557,11 @@ pub fn show_bundle_reader(
             );
         }
         if let Some(report) = &bundle.headless_report {
-            let lbl = if report.scenarios.is_empty() {
+            let checks_total: usize = report.scenarios.iter().map(|s| s.checks_total).sum();
+            let checks_passed: usize = report.scenarios.iter().map(|s| s.checks_passed).sum();
+            let lbl = if checks_total > 0 {
+                format!("验收报告 ({checks_passed}/{checks_total})")
+            } else if report.scenarios.is_empty() {
                 "验收报告".to_owned()
             } else {
                 let pass = report.scenarios.iter().filter(|s| s.passed).count();
@@ -548,6 +627,15 @@ fn show_images_tab(
                 .hint_text("筛选截图名…")
                 .desired_width(220.0),
         );
+        ui.add_space(6.0);
+        let sort_lbl = if state.artifact_images_reverse {
+            "倒序（最新在前）"
+        } else {
+            "正序"
+        };
+        if filter_pill(ui, p, sort_lbl, state.artifact_images_reverse).clicked() {
+            state.artifact_images_reverse = !state.artifact_images_reverse;
+        }
         ui.add_space(8.0);
         ui.label(
             RichText::new("点击任意截图可全屏缩放 / 键盘左右切换 / 双图对比")
@@ -558,7 +646,7 @@ fn show_images_tab(
     ui.add_space(12.0);
 
     let q = state.artifact_search.trim().to_lowercase();
-    let visible: Vec<&ArtifactFileEntry> = images
+    let mut visible: Vec<&ArtifactFileEntry> = images
         .iter()
         .copied()
         .filter(|img| {
@@ -567,13 +655,15 @@ fn show_images_tab(
                 || img.rel_path.to_lowercase().contains(&q)
         })
         .collect();
+    if state.artifact_images_reverse {
+        visible.reverse();
+    }
 
     if visible.is_empty() {
         ui.label(RichText::new("没有匹配的截图").size(13.0).color(p.dim));
         return;
     }
 
-    let all_paths: Vec<PathBuf> = visible.iter().map(|img| img.path.clone()).collect();
     let avail_w = (ui.available_width() - 12.0).max(210.0);
     let gap = 10.0_f32;
     let cols = ((avail_w + gap) / (210.0 + gap)).floor().max(1.0) as usize;
@@ -581,115 +671,123 @@ fn show_images_tab(
     let inner_w = (card_w - 14.0).max(140.0);
     let thumb_h = (inner_w * 9.0 / 16.0).round().clamp(90.0, 140.0);
     let card_h = thumb_h + 36.0;
-    let row_h = card_h + gap;
     let num_rows = visible.len().div_ceil(cols);
 
-    ScrollArea::vertical()
-        .id_salt("fog_artifact_images_grid")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, num_rows, |ui, row_range| {
-            for row_idx in row_range {
-                let start = row_idx * cols;
-                let end = (start + cols).min(visible.len());
-                let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, card_h), Sense::hover());
+    // 关键：将 item_spacing.y 设为 gap 并与 show_rows(card_h) 严格匹配，消除滚动漂移与底部行裁切
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        ScrollArea::vertical()
+            .id_salt("fog_artifact_images_grid")
+            .auto_shrink([false, false])
+            .show_rows(ui, card_h, num_rows, |ui, row_range| {
+                for row_idx in row_range {
+                    let start = row_idx * cols;
+                    let end = (start + cols).min(visible.len());
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(vec2(avail_w, card_h), Sense::hover());
 
-                for (col_i, img_entry) in visible[start..end].iter().enumerate() {
-                    let idx = start + col_i;
-                    let cx = row_rect.left() + col_i as f32 * (card_w + gap);
-                    let card_rect = egui::Rect::from_min_size(pos2(cx, row_rect.top()), vec2(card_w, card_h));
-
-                    ui.painter().rect_filled(card_rect, CornerRadius::same(R_CARD), p.surface);
-                    ui.painter().rect_stroke(
-                        card_rect,
-                        CornerRadius::same(R_CARD),
-                        Stroke::new(1.0_f32, p.hairline),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    let thumb_rect = egui::Rect::from_min_size(
-                        pos2(card_rect.left() + 7.0, card_rect.top() + 7.0),
-                        Vec2::new(inner_w, thumb_h),
-                    );
-                    let thumb_resp = ui.interact(
-                        thumb_rect,
-                        ui.id().with(("art_thumb", idx, &img_entry.rel_path)),
-                        Sense::click(),
-                    );
-                    if thumb_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-
-                    if let Some(tex) = state.thumbs.get(&img_entry.path) {
-                        let ts = tex.size_vec2();
-                        let fit = (thumb_rect.width() / ts.x.max(1.0))
-                            .min(thumb_rect.height() / ts.y.max(1.0));
-                        let draw_rect =
-                            egui::Rect::from_center_size(thumb_rect.center(), ts * fit);
-                        ui.painter()
-                            .rect_filled(thumb_rect, CornerRadius::same(R), p.rail);
-                        ui.painter().image(
-                            tex.id(),
-                            draw_rect,
-                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
+                    for (col_i, img_entry) in visible[start..end].iter().enumerate() {
+                        let idx = start + col_i;
+                        let cx = row_rect.left() + col_i as f32 * (card_w + gap);
+                        let card_rect = egui::Rect::from_min_size(
+                            pos2(cx, row_rect.top()),
+                            vec2(card_w, card_h),
                         );
-                    } else {
-                        if !state.thumbs.is_pending(&img_entry.path)
-                            && state.thumbs.error_for(&img_entry.path).is_none()
-                        {
-                            state.thumbs.mark_pending(img_entry.path.clone());
-                            actions.push(UiAction::RequestThumb(img_entry.path.clone()));
+
+                        ui.painter()
+                            .rect_filled(card_rect, CornerRadius::same(R_CARD), p.surface);
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            CornerRadius::same(R_CARD),
+                            Stroke::new(1.0_f32, p.hairline),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let thumb_rect = egui::Rect::from_min_size(
+                            pos2(card_rect.left() + 7.0, card_rect.top() + 7.0),
+                            Vec2::new(inner_w, thumb_h),
+                        );
+                        let thumb_resp = ui.interact(
+                            thumb_rect,
+                            ui.id().with(("art_thumb", idx, &img_entry.rel_path)),
+                            Sense::click(),
+                        );
+                        if thumb_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        ui.painter()
-                            .rect_filled(thumb_rect, CornerRadius::same(R), p.rail);
-                        ui.painter().text(
-                            thumb_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            state
-                                .thumbs
-                                .error_for(&img_entry.path)
-                                .unwrap_or("读取中…"),
-                            egui::FontId::proportional(11.5),
-                            p.dim,
+
+                        if let Some(tex) = state.thumbs.get(&img_entry.path) {
+                            let ts = tex.size_vec2();
+                            let fit = (thumb_rect.width() / ts.x.max(1.0))
+                                .min(thumb_rect.height() / ts.y.max(1.0));
+                            let draw_rect =
+                                egui::Rect::from_center_size(thumb_rect.center(), ts * fit);
+                            ui.painter()
+                                .rect_filled(thumb_rect, CornerRadius::same(R), p.rail);
+                            ui.painter().image(
+                                tex.id(),
+                                draw_rect,
+                                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            if !state.thumbs.is_pending(&img_entry.path)
+                                && state.thumbs.error_for(&img_entry.path).is_none()
+                            {
+                                state.thumbs.mark_pending(img_entry.path.clone());
+                                actions.push(UiAction::RequestThumb(img_entry.path.clone()));
+                            }
+                            ui.painter()
+                                .rect_filled(thumb_rect, CornerRadius::same(R), p.rail);
+                            ui.painter().text(
+                                thumb_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                state
+                                    .thumbs
+                                    .error_for(&img_entry.path)
+                                    .unwrap_or("读取中…"),
+                                egui::FontId::proportional(11.5),
+                                p.dim,
+                            );
+                        }
+
+                        if thumb_resp
+                            .on_hover_text(format!(
+                                "{} ({})\n点击放大 / 双图对比",
+                                img_entry.rel_path,
+                                fmt_bytes(img_entry.size_bytes)
+                            ))
+                            .clicked()
+                        {
+                            let all_paths: Vec<PathBuf> =
+                                visible.iter().map(|img| img.path.clone()).collect();
+                            state.lightbox = Some(LightboxState::open(all_paths, idx));
+                        }
+
+                        let label_rect = egui::Rect::from_min_max(
+                            pos2(card_rect.left() + 8.0, thumb_rect.bottom() + 4.0),
+                            pos2(card_rect.right() - 8.0, card_rect.bottom() - 4.0),
+                        );
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .max_rect(label_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&img_entry.name)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.sub),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
                     }
-
-                    if thumb_resp
-                        .on_hover_text(format!(
-                            "{} ({})\n点击放大 / 双图对比",
-                            img_entry.rel_path,
-                            fmt_bytes(img_entry.size_bytes)
-                        ))
-                        .clicked()
-                    {
-                        state.lightbox = Some(LightboxState::open(all_paths.clone(), idx));
-                    }
-
-                    let label_rect = egui::Rect::from_min_max(
-                        pos2(card_rect.left() + 8.0, thumb_rect.bottom() + 4.0),
-                        pos2(card_rect.right() - 8.0, card_rect.bottom() - 4.0),
-                    );
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new()
-                            .max_rect(label_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&img_entry.name)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(p.sub),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
                 }
-
-                ui.add_space(gap);
-            }
-        });
+            });
+    });
 }
 
 fn show_report_tab(
@@ -794,7 +892,31 @@ fn show_report_tab(
                     },
                 );
 
-                if !sc.failed_checks.is_empty() {
+                if !sc.checks.is_empty() {
+                    ui.add_space(6.0);
+                    for chk in &sc.checks {
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.0);
+                            status_dot(ui, if chk.passed { p.ok } else { p.danger }, false);
+                            ui.label(
+                                RichText::new(&chk.name)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(if chk.passed { p.ink } else { p.danger }),
+                            );
+                            if !chk.detail.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&chk.detail)
+                                            .size(11.5)
+                                            .color(if chk.passed { p.dim } else { p.danger }),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    }
+                } else if !sc.failed_checks.is_empty() {
                     ui.add_space(4.0);
                     for fail in &sc.failed_checks {
                         ui.horizontal(|ui| {
@@ -953,7 +1075,7 @@ fn show_text_tab(
                 ui.label(RichText::new(format!("无法预览：{err}")).size(13.0).color(p.warn));
                 return;
             }
-            let Some(preview) = state.text_preview.clone() else {
+            let Some(preview) = state.text_preview.take() else {
                 ui.label(RichText::new("请选择左侧文件查看内容").size(13.0).color(p.dim));
                 return;
             };
@@ -1004,13 +1126,12 @@ fn show_text_tab(
 
             ui.add_space(8.0);
 
-            let q = state.text_preview_filter.trim().to_lowercase();
-            let filtered_lines: Vec<(usize, &str)> = preview
-                .content
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| q.is_empty() || line.to_lowercase().contains(&q))
-                .collect();
+            let (filtered_indices, line_ranges) = state.text_filter_cache.update(
+                &preview.path,
+                preview.total_bytes,
+                &preview.content,
+                &state.text_preview_filter,
+            );
 
             Frame::NONE
                 .fill(p.rail)
@@ -1019,30 +1140,36 @@ fn show_text_tab(
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     let row_h = 19.0;
-                    ScrollArea::both()
-                        .id_salt("fog_artifact_text_viewer_scroll")
-                        .auto_shrink([false, false])
-                        .show_rows(ui, row_h, filtered_lines.len(), |ui, range| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for (line_no, text) in &filtered_lines[range] {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:>5}", line_no + 1))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(p.dim),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(*text)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(preview_line_color(p, text)),
-                                    );
-                                });
-                            }
-                        });
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ScrollArea::both()
+                            .id_salt("fog_artifact_text_viewer_scroll")
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_h, filtered_indices.len(), |ui, range| {
+                                for &line_no in &filtered_indices[range] {
+                                    let (s, e) = line_ranges[line_no];
+                                    let text = &preview.content[s..e];
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:>5}", line_no + 1))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.dim),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(text)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(preview_line_color(p, text)),
+                                        );
+                                    });
+                                }
+                            });
+                    });
                 });
+
+            state.text_preview = Some(preview);
         },
     );
 }
@@ -1404,12 +1531,25 @@ fn bundle_short_meta(bundle: &ArtifactBundle) -> String {
     if bundle.image_count > 0 {
         parts.push(format!("{} 图", bundle.image_count));
     }
-    if let Some(report) = &bundle.headless_report {
-        if !report.scenarios.is_empty() {
-            let pass = report.scenarios.iter().filter(|s| s.passed).count();
-            parts.push(format!("{pass}/{} PASS", report.scenarios.len()));
+    let summary = bundle
+        .headless_summary
+        .as_ref()
+        .cloned()
+        .or_else(|| bundle.headless_report.as_ref().map(HeadlessReport::summary));
+    if let Some(summary) = summary {
+        let verdict = if summary.overall_pass { "PASS" } else { "FAIL" };
+        if summary.checks_total > 0 {
+            parts.push(format!(
+                "{}/{} {verdict}",
+                summary.checks_passed, summary.checks_total
+            ));
+        } else if summary.scenarios_total > 0 {
+            parts.push(format!(
+                "{}/{} {verdict}",
+                summary.scenarios_passed, summary.scenarios_total
+            ));
         } else {
-            parts.push(if report.overall_pass { "PASS" } else { "FAIL" }.to_owned());
+            parts.push(verdict.to_owned());
         }
     } else if bundle.binary_count > 0 {
         parts.push(format!("{} 成品", bundle.binary_count));
@@ -1425,8 +1565,13 @@ fn bundle_short_meta(bundle: &ArtifactBundle) -> String {
 fn bundle_status_color(bundle: &ArtifactBundle, p: Palette) -> Color32 {
     if !bundle.exists {
         p.warn
-    } else if let Some(report) = &bundle.headless_report {
-        if report.overall_pass {
+    } else if let Some(pass) = bundle
+        .headless_summary
+        .as_ref()
+        .map(|s| s.overall_pass)
+        .or_else(|| bundle.headless_report.as_ref().map(|r| r.overall_pass))
+    {
+        if pass {
             p.ok
         } else {
             p.danger

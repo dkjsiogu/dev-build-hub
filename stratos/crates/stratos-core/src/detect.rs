@@ -21,6 +21,14 @@ static WRAPPER_VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"gradle-([0-9][^-]*)-").unwrap());
 static JAVA_VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"JavaLanguageVersion\s*\.\s*of\s*\(\s*([0-9]+)\s*\)").unwrap());
+static JVM_TOOLCHAIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"jvmToolchain\s*\(\s*([0-9]+)\s*\)").unwrap());
+static OPTIONS_RELEASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"options\s*\.\s*release(?:\s*\.\s*set\s*\(|\s*=\s*)\s*([0-9]+)").unwrap()
+});
+static SOURCE_COMPAT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"sourceCompatibility\s*=?\s*(?:JavaVersion\.)?VERSION_(?:1_)?([0-9]+)").unwrap()
+});
 static WARM_PROPERTY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^[A-Za-z0-9_.]*(minecraft|neo|forge|loader|fabric|parchment|mappings|mc)[A-Za-z0-9_.]*=",
@@ -32,7 +40,6 @@ static EXCLUDED_PROPERTY: LazyLock<Regex> =
 static CMAKE_PACKAGES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)#[^\n]*|\b(find_package|pkg_check_modules)\s*\(([^)]*)\)").unwrap()
 });
-const HUB_WORKFLOWS: &str = "dkjsiogu/dev-build-hub/.github/workflows/";
 
 pub fn find_project_root(dir: &Path) -> PathBuf {
     let absolute = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -63,7 +70,7 @@ fn build_gradle(dir: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn makefile(dir: &Path) -> Option<&'static str> {
-    ["Makefile", "gcc/Makefile"]
+    ["Makefile", "GNUmakefile", "makefile", "gcc/Makefile"]
         .into_iter()
         .find(|name| dir.join(name).is_file())
 }
@@ -256,10 +263,16 @@ fn minecraft(dir: &Path) -> ToolchainInfo {
         (None, None)
     };
     let mc_version = property(&["minecraft_version", "mc_version"]);
+    let prop_java = property(&["java_version"]);
     let java = JAVA_VERSION
         .captures(&build)
+        .or_else(|| JVM_TOOLCHAIN.captures(&build))
+        .or_else(|| OPTIONS_RELEASE.captures(&build))
+        .or_else(|| SOURCE_COMPAT.captures(&build))
         .and_then(|captures| captures.get(1))
-        .map_or("21", |value| value.as_str());
+        .map(|value| value.as_str())
+        .or(prop_java.as_deref())
+        .unwrap_or("21");
     let mut summary = mc_version
         .as_ref()
         .map_or_else(|| "Gradle Java".into(), |version| format!("MC {version}"));
@@ -284,7 +297,7 @@ fn minecraft(dir: &Path) -> ToolchainInfo {
             .map(str::to_owned),
         java_version: Some(java.into()),
         warmpack_fingerprint: Some(fingerprint(wrapper.as_deref(), &props, java)),
-        mod_id: property(&["mod_id"]),
+        mod_id: property(&["mod_id", "modId", "archives_base_name"]),
         ..ToolchainInfo::default()
     }
 }
@@ -296,29 +309,69 @@ fn manifest(dir: &Path) -> Option<Value> {
         .ok()
 }
 
-fn has_gui_deps(value: &Value) -> bool {
-    let is_gui = |name: &str| matches!(name, "eframe" | "egui" | "winit" | "rfd");
-    let Some(table) = value.as_table() else {
-        return false;
-    };
-    table.iter().any(|(key, value)| match key.as_str() {
-        "dependencies" | "dev-dependencies" | "build-dependencies" => {
-            value.as_table().is_some_and(|deps| {
-                deps.iter().any(|(name, value)| {
-                    is_gui(name)
-                        || value
-                            .get("package")
-                            .and_then(Value::as_str)
-                            .is_some_and(is_gui)
-                })
-            })
+fn collect_rust_deps(value: &Value, gui: &mut bool, apt: &mut Vec<String>) {
+    let push_unique = |list: &mut Vec<String>, pkg: &str| {
+        if !list.iter().any(|existing| existing == pkg) {
+            list.push(pkg.to_owned());
         }
-        "workspace" => has_gui_deps(value),
-        "target" => value
-            .as_table()
-            .is_some_and(|targets| targets.values().any(has_gui_deps)),
-        _ => false,
-    })
+    };
+    let inspect_dep = |name: &str, gui: &mut bool, apt: &mut Vec<String>| match name {
+        "eframe" | "egui" | "winit" | "rfd" | "iced" | "slint" | "tao" | "wry" | "bevy"
+        | "softbuffer" | "pixels" => {
+            *gui = true;
+            for pkg in [
+                "pkg-config",
+                "libxkbcommon-dev",
+                "libgl1-mesa-dev",
+                "libxcb-shape0-dev",
+                "libxcb-xfixes0-dev",
+            ] {
+                push_unique(apt, pkg);
+            }
+        }
+        "openssl-sys" | "openssl" => {
+            push_unique(apt, "pkg-config");
+            push_unique(apt, "libssl-dev");
+        }
+        "libudev-sys" | "serialport" => {
+            push_unique(apt, "pkg-config");
+            push_unique(apt, "libudev-dev");
+        }
+        "alsa-sys" | "cpal" => {
+            push_unique(apt, "pkg-config");
+            push_unique(apt, "libasound2-dev");
+        }
+        "bindgen" | "clang-sys" => {
+            push_unique(apt, "libclang-dev");
+        }
+        _ => {}
+    };
+    let Some(table) = value.as_table() else {
+        return;
+    };
+    for (key, value) in table {
+        match key.as_str() {
+            "dependencies" | "dev-dependencies" | "build-dependencies" => {
+                if let Some(deps) = value.as_table() {
+                    for (name, spec) in deps {
+                        inspect_dep(name, gui, apt);
+                        if let Some(pkg) = spec.get("package").and_then(Value::as_str) {
+                            inspect_dep(pkg, gui, apt);
+                        }
+                    }
+                }
+            }
+            "workspace" => collect_rust_deps(value, gui, apt),
+            "target" => {
+                if let Some(targets) = value.as_table() {
+                    for target in targets.values() {
+                        collect_rust_deps(target, gui, apt);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn workspace_paths(root: &Path, patterns: Option<&Value>) -> BTreeSet<PathBuf> {
@@ -423,31 +476,32 @@ fn rust(dir: &Path) -> ToolchainInfo {
         let noun = if count == 1 { "crate" } else { "crates" };
         summary.push_str(&format!(" · workspace ({count} {noun})"));
     }
-    let gui = has_gui_deps(&manifest_value)
-        || members
-            .iter()
-            .filter_map(|path| manifest(path))
-            .any(|value| has_gui_deps(&value));
+    let mut gui = false;
+    let mut detected_apt_deps = Vec::new();
+    collect_rust_deps(&manifest_value, &mut gui, &mut detected_apt_deps);
+    for member in members.iter().filter_map(|path| manifest(path)) {
+        collect_rust_deps(&member, &mut gui, &mut detected_apt_deps);
+    }
     ToolchainInfo {
         summary,
         rust_msrv: msrv.map(str::to_owned),
         rust_workspace_members: members.len(),
         has_gui_deps: gui,
-        detected_apt_deps: if gui {
-            [
-                "pkg-config",
-                "libxkbcommon-dev",
-                "libgl1-mesa-dev",
-                "libxcb-shape0-dev",
-                "libxcb-xfixes0-dev",
-            ]
-            .map(str::to_owned)
-            .to_vec()
-        } else {
-            Vec::new()
-        },
+        detected_apt_deps,
         ..ToolchainInfo::default()
     }
+}
+
+fn has_cubemx_ioc(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ioc"))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+    })
 }
 
 fn cpp(dir: &Path, ecosystem: Ecosystem) -> ToolchainInfo {
@@ -460,7 +514,13 @@ fn cpp(dir: &Path, ecosystem: Ecosystem) -> ToolchainInfo {
     let text = fs::read_to_string(dir.join(name))
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let stm32 = text.contains("stm32");
+    let toolchain_file = if cmake && dir.join("cmake/gcc-arm-none-eabi.cmake").is_file() {
+        Some("cmake/gcc-arm-none-eabi.cmake".to_owned())
+    } else {
+        None
+    };
+    let cubemx = cmake && (toolchain_file.is_some() || has_cubemx_ioc(dir));
+    let stm32 = cubemx || text.contains("stm32");
     let embedded = stm32 || text.contains("cortex-m") || text.contains("arm-none-eabi");
     let summary = if embedded {
         format!(
@@ -489,6 +549,7 @@ fn cpp(dir: &Path, ecosystem: Ecosystem) -> ToolchainInfo {
         summary,
         is_embedded: embedded,
         detected_apt_deps,
+        toolchain_file,
         ..ToolchainInfo::default()
     }
 }
@@ -570,6 +631,29 @@ fn yaml_scalar(value: &str) -> &str {
     }
 }
 
+fn is_hub_reusable_ref(value: &str) -> bool {
+    let Some((slug, rest)) = value.split_once("/.github/workflows/") else {
+        return false;
+    };
+    if !valid_slug(slug) {
+        return false;
+    }
+    let Some((workflow, git_ref)) = rest.split_once('@') else {
+        return false;
+    };
+    matches!(
+        workflow,
+        "reusable-build.yml"
+            | "reusable-warm-cache.yml"
+            | "reusable-headless.yml"
+            | "reusable-rust.yml"
+            | "reusable-cpp.yml"
+    ) && !git_ref.is_empty()
+        && !git_ref
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
+
 fn classify_workflow(file_name: &str, text: &str) -> WorkflowFile {
     let mut display_name = file_name;
     let mut uses_hub_v1 = false;
@@ -597,11 +681,7 @@ fn classify_workflow(file_name: &str, text: &str) -> WorkflowFile {
         }
         let key = yaml_scalar(key);
         let value = yaml_scalar(value);
-        if key == "uses"
-            && value
-                .strip_prefix(HUB_WORKFLOWS)
-                .is_some_and(|value| value.starts_with("reusable-") && value.ends_with("@v1"))
-        {
+        if key == "uses" && is_hub_reusable_ref(value) {
             uses_hub_v1 = true;
         }
         if indent == 0 && key == "name" && !value.is_empty() {
@@ -688,6 +768,89 @@ fn public_remote(remote: &str) -> Option<String> {
     Some(url.into())
 }
 
+pub fn read_git_origin_slug(hub_root: &Path) -> Option<String> {
+    let git_entry = hub_root.join(".git");
+    let config_path = if git_entry.is_dir() {
+        git_entry.join("config")
+    } else if git_entry.is_file() {
+        let content = fs::read_to_string(&git_entry).ok()?;
+        let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
+        let resolved = if Path::new(gitdir).is_absolute() {
+            PathBuf::from(gitdir)
+        } else {
+            hub_root.join(gitdir)
+        };
+        let commondir = fs::read_to_string(resolved.join("commondir")).ok();
+        let base = commondir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rel| resolved.join(rel))
+            .unwrap_or(resolved);
+        base.join("config")
+    } else {
+        return None;
+    };
+    let text = fs::read_to_string(config_path).ok()?;
+    let mut in_origin = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_origin = trimmed == r#"[remote "origin"]"#;
+            continue;
+        }
+        if in_origin {
+            if let Some((key, val)) = trimmed.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    return parse_github_remote(val.trim());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_porcelain_v2(raw: &str) -> (Option<String>, Option<String>, usize, u32, u32) {
+    let mut branch = None;
+    let mut commit_short = None;
+    let mut dirty_files = 0usize;
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let mut records = raw.split_terminator('\0');
+    while let Some(record) = records.next() {
+        if let Some(header) = record.strip_prefix("# ") {
+            if let Some(oid) = header.strip_prefix("branch.oid ") {
+                if oid != "(initial)" && !oid.is_empty() {
+                    commit_short = Some(oid[..oid.len().min(7)].to_owned());
+                }
+            } else if let Some(head) = header.strip_prefix("branch.head ") {
+                if head != "(detached)" && !head.is_empty() {
+                    branch = Some(head.to_owned());
+                }
+            } else if let Some(ab) = header.strip_prefix("branch.ab ") {
+                for part in ab.split_whitespace() {
+                    if let Some(n) = part.strip_prefix('+') {
+                        ahead = n.parse().unwrap_or(0);
+                    } else if let Some(n) = part.strip_prefix('-') {
+                        behind = n.parse().unwrap_or(0);
+                    }
+                }
+            }
+        } else if let Some(first) = record.as_bytes().first() {
+            match first {
+                b'1' | b'u' | b'?' => dirty_files += 1,
+                b'2' => {
+                    dirty_files += 1;
+                    // Rename/copy entries carry the original path as the next NUL-separated record.
+                    records.next();
+                }
+                _ => {}
+            }
+        }
+    }
+    (branch, commit_short, dirty_files, ahead, behind)
+}
+
 pub async fn inspect_git(dir: &Path) -> GitInfo {
     async fn git(dir: &Path, args: &[&str]) -> Option<String> {
         let mut command = Command::new("git");
@@ -717,45 +880,20 @@ pub async fn inspect_git(dir: &Path) -> GitInfo {
             ..GitInfo::default()
         };
     }
-    let (branch, commit, status, divergence, remote) = tokio::join!(
-        git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
-        git(&root, &["rev-parse", "--short", "HEAD"]),
-        git(&root, &["status", "--porcelain=v1", "-z"]),
-        git(
-            &root,
-            &["rev-list", "--left-right", "--count", "@{u}...HEAD"]
-        ),
+    let (status, remote) = tokio::join!(
+        git(&root, &["status", "--porcelain=v2", "--branch", "-z"]),
         git(&root, &["remote", "get-url", "origin"]),
     );
-    let branch = match branch {
-        Some(branch) if branch == "HEAD" => None,
-        Some(branch) => Some(branch),
-        None => git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await,
-    };
-    let mut counts = divergence
-        .as_deref()
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter_map(|count| count.parse().ok());
-    let mut records = status.as_deref().unwrap_or_default().split_terminator('\0');
-    let mut dirty_files = 0;
-    while let Some(record) = records.next() {
-        dirty_files += 1;
-        if record
-            .get(..2)
-            .is_some_and(|flags| flags.contains(['R', 'C']))
-        {
-            records.next();
-        }
-    }
+    let (branch, commit_short, dirty_files, ahead, behind) =
+        parse_porcelain_v2(status.as_deref().unwrap_or_default());
     GitInfo {
         is_git_repo: true,
         root,
         branch,
-        commit_short: commit,
+        commit_short,
         dirty_files,
-        behind: counts.next().unwrap_or(0),
-        ahead: counts.next().unwrap_or(0),
+        ahead,
+        behind,
         remote_slug: remote.as_deref().and_then(parse_github_remote),
         remote_url: remote.as_deref().and_then(public_remote),
     }
@@ -801,7 +939,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         fs::create_dir_all(root.join(".github/workflows"))?;
-        fs::write(root.join(".github/workflows/pipeline.yml"), format!("jobs:\n  build:\n    uses: {HUB_WORKFLOWS}reusable-cpp.yml@v1\n  test:\n    needs: build\n"))?;
+        fs::write(root.join(".github/workflows/pipeline.yml"), "jobs:\n  build:\n    uses: example/dev-build-hub/.github/workflows/reusable-cpp.yml@v1\n  test:\n    needs: build\n")?;
         fs::write(
             root.join(".github/workflows/check.yml"),
             "jobs:\n  check:\n    runs-on: ubuntu-latest\n",
@@ -924,13 +1062,15 @@ mod tests {
 
     #[test]
     fn classifies_workflows_and_parses_only_github_origins() {
-        let content = format!("name: 'Build # then test'\njobs:\n  build:\n    uses: \"{HUB_WORKFLOWS}reusable-cpp.yml@v1\" # hub\n  test:\n    needs: build\n    strategy:\n      matrix:\n        mode: [a, b]\n");
-        let workflow = classify_workflow("pipeline.yaml", &content);
+        let content = "name: 'Build # then test'\njobs:\n  build:\n    uses: \"custom-org/custom-hub/.github/workflows/reusable-cpp.yml@main\" # hub\n  test:\n    needs: build\n    strategy:\n      matrix:\n        mode: [a, b]\n";
+        let workflow = classify_workflow("pipeline.yaml", content);
         assert_eq!(workflow.kind, WorkflowKind::CustomMultiJob);
         assert_eq!(workflow.display_name, "Build # then test");
         assert!(workflow.uses_hub_v1);
-        let script = format!("jobs:\n  job:\n    steps:\n      - run: |\n          uses: {HUB_WORKFLOWS}reusable-cpp.yml@v1\n          needs: fake\n");
-        let workflow = classify_workflow("script.yml", &script);
+        assert!(!is_hub_reusable_ref("example/other/.github/workflows/custom.yml@v1"));
+        assert!(!is_hub_reusable_ref("bad slug/.github/workflows/reusable-cpp.yml@v1"));
+        let script = "jobs:\n  job:\n    steps:\n      - run: |\n          uses: example/dev-build-hub/.github/workflows/reusable-cpp.yml@v1\n          needs: fake\n";
+        let workflow = classify_workflow("script.yml", script);
         assert_eq!(workflow.kind, WorkflowKind::CustomOther);
         assert!(!workflow.uses_hub_v1);
         assert_eq!(
@@ -953,5 +1093,76 @@ mod tests {
                 .as_deref(),
             Some("https://github.com/example/demo.git")
         );
+    }
+
+    #[test]
+    fn parses_porcelain_v2_and_extended_ecosystems() -> Result<()> {
+        let (branch, commit, dirty, ahead, behind) = parse_porcelain_v2(
+            "# branch.oid 0123456789abcdef\0# branch.head main\0# branch.ab +3 -2\x001 .M N... 100644 100644 100644 a b foo.rs\x002 R. N... 100644 100644 100644 a b R100 new.rs\0old.rs\0? untracked.txt\0",
+        );
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(commit.as_deref(), Some("0123456"));
+        assert_eq!((dirty, ahead, behind), (3, 3, 2));
+        let (branch, commit, dirty, ahead, behind) =
+            parse_porcelain_v2("# branch.oid (initial)\0# branch.head master\0");
+        assert_eq!(branch.as_deref(), Some("master"));
+        assert_eq!(commit, None);
+        assert_eq!((dirty, ahead, behind), (0, 0, 0));
+        let (branch, commit, _, _, _) =
+            parse_porcelain_v2("# branch.oid deadbeef0000\0# branch.head (detached)\0");
+        assert_eq!(branch, None);
+        assert_eq!(commit.as_deref(), Some("deadbee"));
+
+        let dir = tempfile::tempdir()?;
+        let mc = dir.path().join("mc");
+        fs::create_dir_all(&mc)?;
+        fs::write(mc.join("gradlew"), "")?;
+        fs::write(mc.join("build.gradle.kts"), "kotlin { jvmToolchain(17) }\n")?;
+        fs::write(mc.join("gradle.properties"), "modId=samplemod\n")?;
+        let (_, info) = detect_project(&mc);
+        assert_eq!(info.java_version.as_deref(), Some("17"));
+        assert_eq!(info.mod_id.as_deref(), Some("samplemod"));
+
+        let rust_sys = dir.path().join("rust-sys");
+        fs::create_dir_all(&rust_sys)?;
+        fs::write(
+            rust_sys.join("Cargo.toml"),
+            "[package]\nname = 'sysdemo'\n[dependencies]\niced = '0.13'\nopenssl = '0.10'\nserialport = '4'\ncpal = '0.15'\nbindgen = '0.70'\n",
+        )?;
+        let (_, info) = detect_project(&rust_sys);
+        assert!(info.has_gui_deps);
+        for dep in [
+            "pkg-config",
+            "libxkbcommon-dev",
+            "libssl-dev",
+            "libudev-dev",
+            "libasound2-dev",
+            "libclang-dev",
+        ] {
+            assert!(
+                info.detected_apt_deps.contains(&dep.to_owned()),
+                "missing {dep} in {:?}",
+                info.detected_apt_deps
+            );
+        }
+
+        let cubemx = dir.path().join("cubemx");
+        fs::create_dir_all(cubemx.join("cmake"))?;
+        fs::write(cubemx.join("CMakeLists.txt"), "project(firmware)\n")?;
+        fs::write(cubemx.join("board.ioc"), "")?;
+        fs::write(cubemx.join("cmake/gcc-arm-none-eabi.cmake"), "")?;
+        let (_, info) = detect_project(&cubemx);
+        assert!(info.is_embedded);
+        assert_eq!(
+            info.toolchain_file.as_deref(),
+            Some("cmake/gcc-arm-none-eabi.cmake")
+        );
+        assert!(info.detected_apt_deps.contains(&"gcc-arm-none-eabi".into()));
+
+        let gnumake = dir.path().join("gnumake");
+        fs::create_dir_all(&gnumake)?;
+        fs::write(gnumake.join("GNUmakefile"), "all:\n")?;
+        assert_eq!(detect_project(&gnumake).0, Ecosystem::CppMakefile);
+        Ok(())
     }
 }

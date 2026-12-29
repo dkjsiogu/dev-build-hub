@@ -1,7 +1,7 @@
 //! Read-only, path-style R2 access using AWS Signature Version 4.
 
 use crate::{
-    config::write_json_atomic,
+    config::write_json_atomic_fast,
     model::{R2PackEntry, R2PrefixStat, R2UsageReport, R2_QUOTA_BYTES},
     secrets::{sanitize_text, R2Credentials},
 };
@@ -12,6 +12,7 @@ use quick_xml::{events::Event, Reader};
 use reqwest::{header, Client, Method, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path, time::Duration};
+use tokio::task::JoinSet;
 use url::{Host, Url};
 
 const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -197,6 +198,7 @@ struct Object {
 
 struct Page {
     objects: Vec<Object>,
+    common_prefixes: Vec<String>,
     next: Option<String>,
 }
 
@@ -205,31 +207,42 @@ fn parse_page(xml: &str) -> Result<Page> {
     let mut reader = Reader::from_str(xml);
     let mut root = false;
     let mut closed = false;
+    let mut in_common_prefix = false;
     let mut listing = None;
     let mut current = None;
     let mut objects = Vec::new();
+    let mut common_prefixes = Vec::new();
     let mut next = None;
     loop {
         match reader.read_event().map_err(|_| invalid())? {
             Event::Start(event) if !closed => {
                 let local = event.local_name();
-                match (root, current.as_mut(), local.as_ref()) {
-                    (false, _, b"ListBucketResult") => root = true,
-                    (false, _, _) => return Err(invalid()),
-                    (true, None, b"Contents") => current = Some(Object::default()),
-                    (true, object, tag) => {
+                match (root, current.as_mut(), in_common_prefix, local.as_ref()) {
+                    (false, _, _, b"ListBucketResult") => root = true,
+                    (false, _, _, _) => return Err(invalid()),
+                    (true, None, false, b"Contents") => current = Some(Object::default()),
+                    (true, None, false, b"CommonPrefixes") => in_common_prefix = true,
+                    (true, object, common, tag) => {
                         let text = reader.read_text(event.name()).map_err(|_| invalid())?;
                         let text = quick_xml::escape::unescape(&text).map_err(|_| invalid())?;
-                        match (object, tag) {
-                            (Some(object), b"Key") => object.key = text.into_owned(),
-                            (Some(object), b"Size") => {
+                        match (object, common, tag) {
+                            (Some(object), false, b"Key") => object.key = text.into_owned(),
+                            (Some(object), false, b"Size") => {
                                 object.size = Some(text.trim().parse().map_err(|_| invalid())?)
                             }
-                            (Some(object), b"LastModified") => {
+                            (Some(object), false, b"LastModified") => {
                                 object.last_modified = text.trim().parse().ok()
                             }
-                            (None, b"NextContinuationToken") => next = Some(text.into_owned()),
-                            (None, b"IsTruncated") => {
+                            (None, true, b"Prefix") => {
+                                let prefix = text.into_owned();
+                                if !prefix.is_empty() {
+                                    common_prefixes.push(prefix);
+                                }
+                            }
+                            (None, false, b"NextContinuationToken") => {
+                                next = Some(text.into_owned())
+                            }
+                            (None, false, b"IsTruncated") => {
                                 listing = Some(text.trim().parse::<bool>().map_err(|_| invalid())?)
                             }
                             _ => (),
@@ -244,6 +257,9 @@ fn parse_page(xml: &str) -> Result<Page> {
                     return Err(invalid());
                 }
                 objects.push(object);
+            }
+            Event::End(event) if event.local_name().as_ref() == b"CommonPrefixes" => {
+                in_common_prefix = false;
             }
             Event::End(event) if event.local_name().as_ref() == b"ListBucketResult" => {
                 closed = true
@@ -263,7 +279,11 @@ fn parse_page(xml: &str) -> Result<Page> {
     } else {
         None
     };
-    Ok(Page { objects, next })
+    Ok(Page {
+        objects,
+        common_prefixes,
+        next,
+    })
 }
 
 fn percent(part: u64, total: u64) -> f64 {
@@ -391,35 +411,60 @@ pub(crate) async fn fetch_with_client(
     ttl_secs: u64,
     force_refresh: bool,
 ) -> Result<R2UsageReport> {
-    if !force_refresh && ttl_secs > 0 {
-        if let Ok(bytes) = tokio::fs::read(cache_path).await {
-            if let Ok(mut report) = serde_json::from_slice::<R2UsageReport>(&bytes) {
+    let mut cached_report = None;
+    if let Ok(bytes) = tokio::fs::read(cache_path).await {
+        if let Ok(mut report) = serde_json::from_slice::<R2UsageReport>(&bytes) {
+            if report.bucket_configured {
+                keep_public_packs(&mut report, creds);
                 let age = (Utc::now() - report.fetched_at).num_seconds();
-                if report.bucket_configured && age >= 0 && (age as u64) < ttl_secs {
-                    keep_public_packs(&mut report, creds);
+                if !force_refresh && ttl_secs > 0 && age >= 0 && (age as u64) < ttl_secs {
                     report.from_cache = true;
                     report.warning = None;
                     return Ok(report);
                 }
+                cached_report = Some(report);
             }
         }
     }
-    let mut report = list(client, creds)
-        .await
-        .map_err(|error| clean_error(error, creds))?;
-    keep_public_packs(&mut report, creds);
-    if write_json_atomic(cache_path, &report).is_err() {
-        report.warning = Some("Could not save the local R2 usage cache".into());
+    match list(client, creds).await {
+        Ok(mut report) => {
+            keep_public_packs(&mut report, creds);
+            if write_json_atomic_fast(cache_path, &report).is_err() {
+                report.warning = Some("Could not save the local R2 usage cache".into());
+            }
+            Ok(report)
+        }
+        Err(error) => {
+            if !force_refresh {
+                if let Some(mut stale) = cached_report {
+                    stale.from_cache = true;
+                    stale.warning = Some("暂无法直连 R2，已展示上次缓存快照".into());
+                    return Ok(stale);
+                }
+            }
+            Err(clean_error(error, creds))
+        }
     }
-    Ok(report)
 }
 
-async fn list(client: &Client, creds: &R2Credentials) -> Result<R2UsageReport> {
-    let mut usage = Usage::new();
+async fn list_prefix(
+    client: &Client,
+    creds: &R2Credentials,
+    prefix: Option<&str>,
+    delimiter: Option<&str>,
+) -> Result<(Vec<Object>, Vec<String>)> {
+    let mut objects = Vec::new();
+    let mut common_prefixes = Vec::new();
     let mut seen = HashSet::new();
     let mut continuation: Option<String> = None;
     loop {
         let mut query = vec![("list-type", "2"), ("max-keys", "1000")];
+        if let Some(prefix) = prefix {
+            query.push(("prefix", prefix));
+        }
+        if let Some(delimiter) = delimiter {
+            query.push(("delimiter", delimiter));
+        }
         if let Some(token) = &continuation {
             query.push(("continuation-token", token));
         }
@@ -439,16 +484,91 @@ async fn list(client: &Client, creds: &R2Credentials) -> Result<R2UsageReport> {
             body.extend_from_slice(&chunk);
         }
         let page = parse_page(std::str::from_utf8(&body).context("R2 listing is not UTF-8")?)?;
-        for object in page.objects {
-            usage.add(object);
-        }
+        objects.extend(page.objects);
+        common_prefixes.extend(page.common_prefixes);
         let Some(token) = page.next else { break };
         if !seen.insert(token.clone()) {
             bail!("R2 repeated a continuation token");
         }
         continuation = Some(token);
     }
+    Ok((objects, common_prefixes))
+}
+
+async fn list(client: &Client, creds: &R2Credentials) -> Result<R2UsageReport> {
+    let ((pack, _), (cache, _), (rust, _), (cpp, _), (root_objs, root_prefixes)) = tokio::try_join!(
+        list_prefix(client, creds, Some("pack/"), None),
+        list_prefix(client, creds, Some("cache/"), None),
+        list_prefix(client, creds, Some("sccache/rust/"), None),
+        list_prefix(client, creds, Some("sccache/cpp/"), None),
+        list_prefix(client, creds, None, Some("/")),
+    )?;
+    let mut usage = Usage::new();
+    for obj in pack
+        .into_iter()
+        .chain(cache)
+        .chain(rust)
+        .chain(cpp)
+        .chain(root_objs)
+    {
+        usage.add(obj);
+    }
+    let mut other_prefixes = Vec::new();
+    let mut saw_sccache = false;
+    for prefix in root_prefixes {
+        match prefix.as_str() {
+            "pack/" | "cache/" => {}
+            "sccache/" => saw_sccache = true,
+            _ => other_prefixes.push(prefix),
+        }
+    }
+    if saw_sccache {
+        let (direct_objs, sub_prefixes) =
+            list_prefix(client, creds, Some("sccache/"), Some("/")).await?;
+        for obj in direct_objs {
+            usage.add(obj);
+        }
+        for sub in sub_prefixes {
+            if sub != "sccache/rust/" && sub != "sccache/cpp/" {
+                other_prefixes.push(sub);
+            }
+        }
+    }
+    if !other_prefixes.is_empty() {
+        let mut tasks = JoinSet::new();
+        for prefix in other_prefixes {
+            let client = client.clone();
+            let creds = creds.clone();
+            tasks.spawn(async move { list_prefix(&client, &creds, Some(&prefix), None).await });
+        }
+        while let Some(res) = tasks.join_next().await {
+            let (objs, _) = res.context("R2 prefix scan task failed")??;
+            for obj in objs {
+                usage.add(obj);
+            }
+        }
+    }
     Ok(usage.report())
+}
+
+/// Probe bucket reachability via ListObjectsV2 max-keys=1 (returns 200 even on empty buckets).
+pub(crate) async fn probe_bucket_reachable(client: &Client, creds: &R2Credentials) -> Result<bool> {
+    let response = send(
+        client,
+        Method::GET,
+        creds,
+        None,
+        &[("list-type", "2"), ("max-keys", "1")],
+    )
+    .await
+    .map_err(|error| clean_error(error, creds))?;
+    match response.status() {
+        StatusCode::OK => Ok(true),
+        status => Err(clean_error(
+            anyhow!("R2 probe returned HTTP {}", status.as_u16()),
+            creds,
+        )),
+    }
 }
 
 /// Check one object with HEAD; only an explicit HTTP 404 means it is absent.
@@ -577,11 +697,83 @@ mod tests {
         });
         let mut report = usage.report();
         keep_public_packs(&mut report, &creds);
-        write_json_atomic(&path, &report)?;
+        write_json_atomic_fast(&path, &report)?;
         assert!(!std::fs::read_to_string(&path)?.contains("sample-bucket"));
         let cached = fetch_r2_usage(&creds, &path, 300, false).await?;
         assert!(cached.from_cache);
         assert_eq!(cached.total_bytes, 100);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_prefix_scan_and_empty_bucket_probe_and_stale_fallback() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+                let body = if first_line.contains("max-keys=1") && !first_line.contains("max-keys=1000") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                } else if first_line.contains("prefix=pack%2F") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>pack/assets-mc1.21.1.tar.zst</Key><Size>1000</Size></Contents></ListBucketResult>"
+                } else if first_line.contains("prefix=cache%2F") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>cache/a</Key><Size>200</Size></Contents></ListBucketResult>"
+                } else if first_line.contains("prefix=sccache%2Frust%2F") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sccache/rust/r</Key><Size>300</Size></Contents></ListBucketResult>"
+                } else if first_line.contains("prefix=sccache%2Fcpp%2F") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                } else if first_line.contains("prefix=sccache%2F") && first_line.contains("delimiter=%2F") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sccache/direct</Key><Size>50</Size></Contents><CommonPrefixes><Prefix>sccache/rust/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>sccache/zig/</Prefix></CommonPrefixes></ListBucketResult>"
+                } else if first_line.contains("prefix=sccache%2Fzig%2F") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sccache/zig/z</Key><Size>75</Size></Contents></ListBucketResult>"
+                } else if first_line.contains("delimiter=%2F") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>root.txt</Key><Size>25</Size></Contents><CommonPrefixes><Prefix>pack/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>cache/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>sccache/</Prefix></CommonPrefixes></ListBucketResult>"
+                } else {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let creds = R2Credentials {
+            endpoint: SecretValue::new(format!("http://{addr}")),
+            bucket: SecretValue::new("demo-bucket"),
+            access_key_id: SecretValue::new("KEY"),
+            secret_access_key: SecretValue::new("SECRET"),
+            cache_token: None,
+            cc_key: None,
+        };
+        let http = client()?;
+        assert!(probe_bucket_reachable(&http, &creds).await?);
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("r2.json");
+        let report = fetch_with_client(&http, &creds, &cache, 300, true).await?;
+        server.await?;
+        assert_eq!(report.total_objects, 6);
+        assert_eq!(report.total_bytes, 1650);
+        // other/ includes root.txt (25) + sccache/direct (50) + sccache/zig/z (75) = 150
+        let other = report.prefixes.iter().find(|p| p.prefix == "other/").unwrap();
+        assert_eq!(other.bytes, 150);
+        assert_eq!(other.objects, 3);
+
+        // Stale cache fallback when server is gone and ttl=0.
+        let stale = fetch_with_client(&http, &creds, &cache, 0, false).await?;
+        assert!(stale.from_cache);
+        assert!(stale.warning.is_some());
+        assert_eq!(stale.total_bytes, 1650);
         Ok(())
     }
 }

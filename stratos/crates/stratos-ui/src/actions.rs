@@ -13,6 +13,7 @@ pub enum UiAction {
     AddProject(PathBuf),
     ScanDirectory(PathBuf),
     RemoveProject(PathBuf),
+    TogglePinProject(PathBuf),
     PreviewOnboard(OnboardRequest),
     ApplyOnboard(OnboardRequest),
     Dispatch(DispatchRequest),
@@ -26,8 +27,10 @@ pub enum UiAction {
         dir: PathBuf,
         run_id: Option<u64>,
         artifact: Option<String>,
+        force: bool,
     },
     RefreshArtifacts,
+    LoadBundleDetail(String),
     PruneArtifacts,
     LoadTextPreview {
         path: PathBuf,

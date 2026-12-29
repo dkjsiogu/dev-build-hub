@@ -98,6 +98,24 @@ pub fn finish_active_op(op_id: &str, event: AgentEvent) {
     let _ = with_store(|store| store.finish_active_op(op_id, event));
 }
 
+pub fn remove_active_op(op_id: &str) {
+    let _ = with_store(|store| store.remove_active_op(op_id));
+}
+
+pub fn prune_stale_ops() {
+    let _ = with_store(|store| {
+        let mut ops = store.ops();
+        if prune(&mut ops) {
+            if let Ok(_lock) = store.lock() {
+                let mut ops = store.ops();
+                if prune(&mut ops) {
+                    let _ = config::write_json_atomic_fast(&store.dir.join(OPS_FILE), &ops);
+                }
+            }
+        }
+    });
+}
+
 pub fn record_event(event: AgentEvent) {
     let _ = with_store(|store| store.record_event(event));
 }
@@ -180,7 +198,7 @@ impl ActivityStore<'_> {
             if let Ok(_lock) = self.lock() {
                 ops = self.ops();
                 if prune(&mut ops) {
-                    let _ = config::write_json_atomic(&self.dir.join(OPS_FILE), &ops);
+                    let _ = config::write_json_atomic_fast(&self.dir.join(OPS_FILE), &ops);
                 }
             }
         }
@@ -224,7 +242,7 @@ impl ActivityStore<'_> {
         prune(&mut ops);
         ops.retain(|active| active.op_id != op.op_id);
         ops.push(op);
-        config::write_json_atomic(&self.dir.join(OPS_FILE), &ops)
+        config::write_json_atomic_fast(&self.dir.join(OPS_FILE), &ops)
     }
 
     fn finish_active_op(&self, op_id: &str, event: AgentEvent) -> Result<()> {
@@ -236,7 +254,7 @@ impl ActivityStore<'_> {
         prune(&mut ops);
         ops.retain(|op| op.op_id != id);
         let removed = if ops.len() != previous {
-            config::write_json_atomic(&self.dir.join(OPS_FILE), &ops)
+            config::write_json_atomic_fast(&self.dir.join(OPS_FILE), &ops)
         } else {
             Ok(())
         };
@@ -244,9 +262,27 @@ impl ActivityStore<'_> {
         removed
     }
 
+    fn remove_active_op(&self, op_id: &str) -> Result<()> {
+        let id = self.sanitize(op_id);
+        let _lock = self.lock()?;
+        let mut ops = self.ops();
+        let previous = ops.len();
+        prune(&mut ops);
+        ops.retain(|op| op.op_id != id);
+        if ops.len() != previous {
+            config::write_json_atomic_fast(&self.dir.join(OPS_FILE), &ops)
+        } else {
+            Ok(())
+        }
+    }
+
     fn record_event(&self, event: AgentEvent) -> Result<()> {
         let event = self.encode_event(event)?;
         let _lock = self.lock()?;
+        let mut ops = self.ops();
+        if prune(&mut ops) {
+            let _ = config::write_json_atomic_fast(&self.dir.join(OPS_FILE), &ops);
+        }
         self.append_event(&event)
     }
 
@@ -319,7 +355,7 @@ impl ActivityStore<'_> {
             bytes.extend_from_slice(line);
             bytes.push(b'\n');
         }
-        Ok(config::write_atomic(&path, &bytes)?)
+        Ok(config::write_atomic_fast(&path, &bytes)?)
     }
 }
 
@@ -331,13 +367,28 @@ fn prune(ops: &mut Vec<ActiveAgentOp>) -> bool {
 }
 
 fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
-        pid != 0 && Path::new("/proc").join(pid.to_string()).is_dir()
+        let proc_dir = Path::new("/proc").join(pid.to_string());
+        let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
+            return false;
+        };
+        if !comm.trim_end().starts_with("stratos") {
+            return false;
+        }
+        let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
+            return false;
+        };
+        stat.rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next())
+            .is_some_and(|state| state != 'Z')
     }
     #[cfg(not(target_os = "linux"))]
     {
-        pid != 0
+        true
     }
 }
 
@@ -420,6 +471,12 @@ mod tests {
         let ops = store.read_active_ops();
         assert_eq!(ops.len(), 2);
         assert_eq!(store.ops().len(), 2);
+        #[cfg(target_os = "linux")]
+        {
+            // Non-stratos live PID (PID 1) must be treated as dead to defeat PID reuse.
+            assert!(!pid_alive(1));
+            assert!(pid_alive(std::process::id()));
+        }
         let running = ops.iter().find(|op| op.op_id == "one").unwrap();
         assert_eq!(running.run_id, Some(42));
         assert_eq!(running.step.as_deref(), Some("[REDACTED]"));
@@ -439,6 +496,19 @@ mod tests {
         );
         assert_eq!(events[0].detail, "workflow [REDACTED]");
         assert!(!fs::read_to_string(temp.path().join(EVENTS_FILE))?.contains("fake-activity-token"));
+        // Verify remove_active_op removes without appending an event, and record_event prunes dead ops.
+        let before_events = store.read_recent_events(10).len();
+        store.remove_active_op("other")?;
+        assert!(store.read_active_ops().is_empty());
+        assert_eq!(store.read_recent_events(10).len(), before_events);
+        #[cfg(target_os = "linux")]
+        {
+            let mut reused = active("reused");
+            reused.pid = 1;
+            config::write_json_atomic_fast(&file, &[reused])?;
+            store.record_event(event("prune-trigger"))?;
+            assert!(store.ops().is_empty());
+        }
         Ok(())
     }
 

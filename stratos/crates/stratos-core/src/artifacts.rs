@@ -2,7 +2,9 @@
 
 use crate::{
     config, github,
-    model::{ArtifactBundle, ArtifactFileEntry, ArtifactFileKind, ArtifactTextPreview},
+    model::{
+        ArtifactBundle, ArtifactFileEntry, ArtifactFileKind, ArtifactTextPreview, HeadlessReport,
+    },
     secrets::{redaction_values, sanitize_env},
 };
 use anyhow::{bail, Context, Result};
@@ -10,6 +12,7 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
+    collections::HashMap,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -17,7 +20,9 @@ use std::{
 
 pub use crate::model::RegisterBundleMeta;
 
-const BUNDLE_LIMIT: usize = 80;
+const BUNDLE_LIMIT: usize = 128;
+const PER_PROJECT_PROTECT: usize = 6;
+const PER_PROJECT_CAP: usize = 36;
 const PREVIEW_LIMIT: usize = 1_048_576;
 const JSON_PRETTY_LIMIT: usize = 512 * 1024;
 const BINARY_PROBE: usize = 4096;
@@ -28,6 +33,30 @@ pub fn vault_root() -> Result<PathBuf> {
 
 pub fn index_path() -> Result<PathBuf> {
     Ok(config::cache_dir()?.join("artifact-index.json"))
+}
+
+pub fn is_within_vault(path: &Path) -> bool {
+    let Ok(vault) = vault_root() else {
+        return false;
+    };
+    let Ok(abs_target) = std::path::absolute(path) else {
+        return false;
+    };
+    let Ok(abs_vault) = std::path::absolute(&vault) else {
+        return false;
+    };
+    if abs_target.starts_with(&abs_vault) {
+        return true;
+    }
+    if let Ok(real_vault) = vault.canonicalize() {
+        if abs_target.starts_with(&real_vault) {
+            return true;
+        }
+        if let Ok(real_target) = path.canonicalize() {
+            return real_target.starts_with(&real_vault);
+        }
+    }
+    false
 }
 
 pub fn vault_run_dir(project_root: &Path, run_id: u64) -> Result<PathBuf> {
@@ -77,20 +106,170 @@ fn file_name(path: &Path) -> String {
 
 struct Index(PathBuf);
 
+fn valid_bundle_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn to_summary(bundle: &ArtifactBundle) -> ArtifactBundle {
+    let headless_summary = bundle
+        .headless_report
+        .as_ref()
+        .map(HeadlessReport::summary)
+        .or_else(|| bundle.headless_summary.clone());
+    ArtifactBundle {
+        id: bundle.id.clone(),
+        project_name: bundle.project_name.clone(),
+        project_path: bundle.project_path.clone(),
+        repo_slug: bundle.repo_slug.clone(),
+        workflow: bundle.workflow.clone(),
+        branch: bundle.branch.clone(),
+        run_id: bundle.run_id,
+        run_url: bundle.run_url.clone(),
+        root_dir: bundle.root_dir.clone(),
+        exists: bundle.exists,
+        pulled_at: bundle.pulled_at,
+        source: bundle.source.clone(),
+        total_files: bundle.total_files,
+        total_bytes: bundle.total_bytes,
+        image_count: bundle.image_count,
+        report_count: bundle.report_count,
+        log_count: bundle.log_count,
+        binary_count: bundle.binary_count,
+        files: Vec::new(),
+        headless_summary,
+        headless_report: None,
+        cache_metric: bundle.cache_metric.clone(),
+    }
+}
+
+fn is_legacy_bundle(bundle: &ArtifactBundle) -> bool {
+    !bundle.files.is_empty() || bundle.headless_report.is_some()
+}
+
+fn needs_headless_check_upgrade(bundle: &ArtifactBundle) -> bool {
+    bundle.headless_report.as_ref().is_some_and(|report| {
+        report.scenarios.iter().any(|sc| {
+            (sc.checks_total > 0 && sc.checks.is_empty())
+                || (report.scenarios.len() == 1
+                    && sc.screenshots.is_empty()
+                    && !report.all_screenshots.is_empty())
+        })
+    })
+}
+
+fn apply_retention(bundles: &mut Vec<ArtifactBundle>) -> Vec<String> {
+    bundles.sort_by_key(|bundle| Reverse(bundle.pulled_at));
+    if bundles.len() <= BUNDLE_LIMIT {
+        return Vec::new();
+    }
+    // Track each bundle's rank (0 = newest) inside its project so fair eviction only triggers
+    // above BUNDLE_LIMIT: noisy repos (> PER_PROJECT_CAP) trim first, quiet repos keep up to
+    // PER_PROJECT_PROTECT.
+    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+    let mut ranks: Vec<usize> = Vec::with_capacity(bundles.len());
+    for bundle in bundles.iter() {
+        let r = seen.entry(bundle.project_path.clone()).or_insert(0);
+        ranks.push(*r);
+        *r += 1;
+    }
+    let mut drop_flags = vec![false; bundles.len()];
+    let mut remaining = bundles.len();
+    for threshold in [PER_PROJECT_CAP, PER_PROJECT_PROTECT, 0] {
+        for idx in (0..bundles.len()).rev() {
+            if remaining <= BUNDLE_LIMIT {
+                break;
+            }
+            if !drop_flags[idx] && ranks[idx] >= threshold {
+                drop_flags[idx] = true;
+                remaining -= 1;
+            }
+        }
+    }
+    let mut kept = Vec::with_capacity(remaining);
+    let mut evicted = Vec::with_capacity(bundles.len() - remaining);
+    for (idx, bundle) in bundles.drain(..).enumerate() {
+        if drop_flags[idx] {
+            evicted.push(bundle.id);
+        } else {
+            kept.push(bundle);
+        }
+    }
+    *bundles = kept;
+    evicted
+}
+
 impl Index {
     fn local() -> Result<Self> {
         Ok(Self(index_path()?))
     }
 
-    fn read(&self) -> Result<Vec<ArtifactBundle>> {
+    fn details_dir(&self) -> PathBuf {
+        self.0
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .join("artifact-details")
+    }
+
+    fn detail_path(&self, bundle_id: &str) -> Option<PathBuf> {
+        valid_bundle_id(bundle_id).then(|| self.details_dir().join(format!("{bundle_id}.json")))
+    }
+
+    fn write_detail(&self, bundle: &ArtifactBundle) -> Result<()> {
+        let Some(path) = self.detail_path(&bundle.id) else {
+            bail!("Invalid artifact bundle id");
+        };
+        let mut full = bundle.clone();
+        if full.headless_summary.is_none() {
+            full.headless_summary = full.headless_report.as_ref().map(HeadlessReport::summary);
+        }
+        config::write_json_compact_atomic(&path, &full)
+            .context("Could not save artifact bundle detail")
+    }
+
+    fn remove_detail(&self, bundle_id: &str) {
+        if let Some(path) = self.detail_path(bundle_id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn read_detail(&self, bundle_id: &str) -> Option<ArtifactBundle> {
+        let path = self.detail_path(bundle_id)?;
+        let (file, _) = config::open_regular_file(&path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn read_raw(&self) -> Result<Vec<ArtifactBundle>> {
         match config::open_regular_file(&self.0) {
-            Ok((file, _)) => serde_json::from_reader(file).context("Invalid artifact index"),
+            Ok((mut file, _)) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .context("Could not read the artifact index")?;
+                serde_json::from_slice(&bytes).context("Invalid artifact index")
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error).context("Could not read the artifact index"),
         }
     }
 
-    fn update<T>(&self, edit: impl FnOnce(&mut Vec<ArtifactBundle>) -> (T, bool)) -> Result<T> {
+    fn read(&self) -> Result<Vec<ArtifactBundle>> {
+        let bundles = self.read_raw()?;
+        if bundles.iter().any(is_legacy_bundle) {
+            self.migrate_legacy()
+        } else {
+            Ok(bundles)
+        }
+    }
+
+    fn lock_checked(&self) -> Result<fs::File> {
         let lock_path = self.0.with_extension("lock");
         match config::symlink_free_metadata(&lock_path) {
             Ok(metadata) if metadata.is_file() => {}
@@ -98,56 +277,196 @@ impl Index {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("Could not inspect the artifact index lock"),
         }
-        let _lock = config::lock_file(&lock_path)?;
-        let mut bundles = self.read()?;
+        Ok(config::lock_file(&lock_path)?)
+    }
+
+    fn migrate_legacy(&self) -> Result<Vec<ArtifactBundle>> {
+        let _lock = self.lock_checked()?;
+        let mut bundles = self.read_raw()?;
+        let mut changed = false;
+        let hub = discover_hub();
+        for bundle in &mut bundles {
+            if !is_legacy_bundle(bundle) {
+                continue;
+            }
+            if bundle_exists(&bundle.root_dir) && needs_headless_check_upgrade(bundle) {
+                if let Some(mut upgraded) = github::inspect_headless_dir(&bundle.root_dir) {
+                    let values = redaction_values(
+                        [bundle.project_path.as_path(), bundle.root_dir.as_path()]
+                            .into_iter()
+                            .chain(hub.as_deref()),
+                    );
+                    scrub_headless_report(&mut upgraded, |text| sanitize_env(text, &values));
+                    bundle.headless_report = Some(upgraded);
+                }
+            }
+            if valid_bundle_id(&bundle.id) {
+                self.write_detail(bundle)?;
+            }
+            *bundle = to_summary(bundle);
+            changed = true;
+        }
+        if changed {
+            let evicted = apply_retention(&mut bundles);
+            for id in evicted {
+                self.remove_detail(&id);
+            }
+            config::write_json_compact_atomic(&self.0, &bundles)
+                .context("Could not save the migrated artifact index")?;
+        }
+        Ok(bundles)
+    }
+
+    fn update<T>(&self, edit: impl FnOnce(&mut Vec<ArtifactBundle>) -> (T, bool)) -> Result<T> {
+        let _lock = self.lock_checked()?;
+        let mut bundles = self.read_raw()?;
         let (result, changed) = edit(&mut bundles);
         if changed {
-            bundles.sort_by_key(|bundle| Reverse(bundle.pulled_at));
-            bundles.truncate(BUNDLE_LIMIT);
-            config::write_json_atomic(&self.0, &bundles)
+            let evicted = apply_retention(&mut bundles);
+            for id in evicted {
+                self.remove_detail(&id);
+            }
+            config::write_json_compact_atomic(&self.0, &bundles)
                 .context("Could not save the artifact index")?;
         }
         Ok(result)
     }
 
     fn upsert(&self, mut bundle: ArtifactBundle) -> Result<ArtifactBundle> {
-        self.update(|bundles| {
-            if let Some(previous) = bundles.iter_mut().find(|old| old.id == bundle.id) {
-                bundle.workflow = bundle.workflow.or_else(|| previous.workflow.clone());
-                bundle.branch = bundle.branch.or_else(|| previous.branch.clone());
-                bundle.repo_slug = bundle.repo_slug.or_else(|| previous.repo_slug.clone());
-                bundle.run_url = bundle.run_url.or_else(|| previous.run_url.clone());
-                *previous = bundle.clone();
-            } else {
-                bundles.push(bundle.clone());
-            }
-            (bundle, true)
-        })
+        bundle.headless_summary = bundle
+            .headless_report
+            .as_ref()
+            .map(HeadlessReport::summary)
+            .or_else(|| bundle.headless_summary.clone());
+        let _lock = self.lock_checked()?;
+        let mut bundles = self.read_raw()?;
+        if let Some(previous) = bundles.iter_mut().find(|old| old.id == bundle.id) {
+            bundle.workflow = bundle.workflow.or_else(|| previous.workflow.clone());
+            bundle.branch = bundle.branch.or_else(|| previous.branch.clone());
+            bundle.repo_slug = bundle.repo_slug.or_else(|| previous.repo_slug.clone());
+            bundle.run_url = bundle.run_url.or_else(|| previous.run_url.clone());
+            self.write_detail(&bundle)?;
+            *previous = to_summary(&bundle);
+        } else {
+            self.write_detail(&bundle)?;
+            bundles.push(to_summary(&bundle));
+        }
+        let evicted = apply_retention(&mut bundles);
+        for id in evicted {
+            self.remove_detail(&id);
+        }
+        config::write_json_compact_atomic(&self.0, &bundles)
+            .context("Could not save the artifact index")?;
+        Ok(bundle)
     }
 
-    fn list(&self, project_filter: Option<&Path>) -> Vec<ArtifactBundle> {
-        let mut bundles = self.read().unwrap_or_default();
+    fn try_list(&self, project_filter: Option<&Path>) -> Result<Vec<ArtifactBundle>> {
+        let mut bundles = self.read()?;
         if let Some(project) = project_filter {
             bundles.retain(|bundle| config::same_path(project, &bundle.project_path));
         }
         for bundle in &mut bundles {
             bundle.exists = bundle_exists(&bundle.root_dir);
         }
-        bundles
+        Ok(bundles)
+    }
+
+    fn load_detail(&self, bundle_id: &str, hub: Option<&Path>) -> Result<Option<ArtifactBundle>> {
+        if !valid_bundle_id(bundle_id) {
+            return Ok(None);
+        }
+        let summaries = self.read()?;
+        let Some(summary) = summaries.into_iter().find(|b| b.id == bundle_id) else {
+            return Ok(None);
+        };
+        let exists = bundle_exists(&summary.root_dir);
+        if let Some(mut detail) = self.read_detail(bundle_id) {
+            detail.exists = exists;
+            detail.workflow = summary.workflow.or(detail.workflow);
+            detail.branch = summary.branch.or(detail.branch);
+            detail.repo_slug = summary.repo_slug.or(detail.repo_slug);
+            detail.run_url = summary.run_url.or(detail.run_url);
+            detail.pulled_at = summary.pulled_at;
+            detail.source = summary.source;
+            if detail.headless_summary.is_none() {
+                detail.headless_summary = detail
+                    .headless_report
+                    .as_ref()
+                    .map(HeadlessReport::summary)
+                    .or(summary.headless_summary);
+            }
+            if exists && needs_headless_check_upgrade(&detail) {
+                if let Some(mut upgraded) = github::inspect_headless_dir(&detail.root_dir) {
+                    let values = redaction_values(
+                        [detail.project_path.as_path(), detail.root_dir.as_path()]
+                            .into_iter()
+                            .chain(hub),
+                    );
+                    scrub_headless_report(&mut upgraded, |text| sanitize_env(text, &values));
+                    detail.headless_summary = Some(upgraded.summary());
+                    detail.headless_report = Some(upgraded);
+                    let _ = self.write_detail(&detail);
+                }
+            }
+            return Ok(Some(detail));
+        }
+        // Fallback: re-scan root_dir if detail sidecar is missing.
+        if exists {
+            let meta = RegisterBundleMeta {
+                project_path: summary.project_path.clone(),
+                project_name: summary.project_name.clone(),
+                repo_slug: summary.repo_slug.clone(),
+                workflow: summary.workflow.clone(),
+                branch: summary.branch.clone(),
+                run_id: summary.run_id,
+                run_url: summary.run_url.clone(),
+                root_dir: summary.root_dir.clone(),
+                source: summary.source.clone(),
+            };
+            if let Ok(mut rebuilt) = scan_bundle_dir(meta) {
+                let values = redaction_values(
+                    [rebuilt.project_path.as_path(), rebuilt.root_dir.as_path()]
+                        .into_iter()
+                        .chain(hub),
+                );
+                scrub_bundle(&mut rebuilt, |text| sanitize_env(text, &values));
+                rebuilt.pulled_at = summary.pulled_at;
+                rebuilt.headless_summary = rebuilt
+                    .headless_report
+                    .as_ref()
+                    .map(HeadlessReport::summary);
+                let _ = self.write_detail(&rebuilt);
+                return Ok(Some(rebuilt));
+            }
+        }
+        let mut fallback = summary;
+        fallback.exists = exists;
+        Ok(Some(fallback))
     }
 
     fn prune(&self) -> Result<usize> {
-        self.update(|bundles| {
-            let count = bundles.len();
-            bundles.retain(
-                |bundle| match config::symlink_free_metadata(&bundle.root_dir) {
+        let (removed, evicted) = self.update(|bundles| {
+            let mut kept = Vec::with_capacity(bundles.len());
+            let mut removed_ids = Vec::new();
+            for bundle in bundles.drain(..) {
+                let keep = match config::symlink_free_metadata(&bundle.root_dir) {
                     Ok(metadata) => metadata.is_dir(),
                     Err(error) => error.kind() != io::ErrorKind::NotFound,
-                },
-            );
-            let removed = count - bundles.len();
-            (removed, removed > 0)
-        })
+                };
+                if keep {
+                    kept.push(bundle);
+                } else {
+                    removed_ids.push(bundle.id);
+                }
+            }
+            let removed = removed_ids.len();
+            *bundles = kept;
+            ((removed, removed_ids), removed > 0)
+        })?;
+        for id in evicted {
+            self.remove_detail(&id);
+        }
+        Ok(removed)
     }
 }
 
@@ -155,12 +474,47 @@ fn bundle_exists(root: &Path) -> bool {
     config::symlink_free_metadata(root).is_ok_and(|metadata| metadata.is_dir())
 }
 
+pub fn try_list_bundles(project_filter: Option<&Path>) -> Result<Vec<ArtifactBundle>> {
+    Index::local()?.try_list(project_filter)
+}
+
 pub fn list_bundles(project_filter: Option<&Path>) -> Vec<ArtifactBundle> {
-    Index::local().map_or_else(|_| Vec::new(), |index| index.list(project_filter))
+    try_list_bundles(project_filter).unwrap_or_default()
+}
+
+pub fn load_bundle_detail(bundle_id: &str) -> Result<Option<ArtifactBundle>> {
+    Index::local()?.load_detail(bundle_id, discover_hub().as_deref())
+}
+
+pub fn list_bundles_full(project_filter: Option<&Path>) -> Result<Vec<ArtifactBundle>> {
+    let index = Index::local()?;
+    let hub = discover_hub();
+    let summaries = index.try_list(project_filter)?;
+    let mut full = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        match index.load_detail(&summary.id, hub.as_deref())? {
+            Some(detail) => full.push(detail),
+            None => full.push(summary),
+        }
+    }
+    Ok(full)
+}
+
+pub fn latest_bundle_summary_for_project(project: &Path) -> Option<ArtifactBundle> {
+    list_bundles(Some(project)).into_iter().next()
 }
 
 pub fn latest_bundle_for_project(project: &Path) -> Option<ArtifactBundle> {
-    list_bundles(Some(project)).into_iter().next()
+    let summary = latest_bundle_summary_for_project(project)?;
+    load_bundle_detail(&summary.id).ok().flatten().or(Some(summary))
+}
+
+pub(crate) fn find_bundle_for_run(project: &Path, run_id: u64) -> Option<ArtifactBundle> {
+    let summary = try_list_bundles(Some(project))
+        .ok()?
+        .into_iter()
+        .find(|b| b.run_id == run_id)?;
+    load_bundle_detail(&summary.id).ok().flatten().or(Some(summary))
 }
 
 pub fn prune_missing_bundles() -> Result<usize> {
@@ -230,7 +584,10 @@ fn scan_bundle_dir(meta: RegisterBundleMeta) -> Result<ArtifactBundle> {
     };
     let mut pending = vec![bundle.root_dir.clone()];
     while let Some(dir) = pending.pop() {
-        if !checked_directory(&dir)? {
+        if !config::symlink_free_under(&bundle.root_dir, &dir)
+            .context("Could not inspect artifact directory")?
+            .is_dir()
+        {
             continue;
         }
         for entry in fs::read_dir(dir)? {
@@ -278,6 +635,7 @@ fn scan_bundle_dir(meta: RegisterBundleMeta) -> Result<ArtifactBundle> {
     });
     bundle.total_files = bundle.files.len();
     bundle.headless_report = github::inspect_headless_dir(&bundle.root_dir);
+    bundle.headless_summary = bundle.headless_report.as_ref().map(HeadlessReport::summary);
     let mut paths: Vec<_> = bundle.files.iter().map(|file| file.path.clone()).collect();
     paths.sort_unstable();
     bundle.cache_metric = github::extract_downloaded_cache_metric(&paths);
@@ -348,23 +706,35 @@ fn scrub_bundle(bundle: &mut ArtifactBundle, scrub: impl Fn(&str) -> String) {
         metric.summary_label = scrub(&metric.summary_label);
     }
     if let Some(report) = &mut bundle.headless_report {
-        scrub_path(&mut report.raw_dir);
-        for path in report
-            .summary_json_path
-            .iter_mut()
-            .chain(&mut report.all_screenshots)
-        {
-            scrub_path(path);
+        scrub_headless_report(report, scrub);
+    }
+}
+
+fn scrub_headless_report(
+    report: &mut crate::model::HeadlessReport,
+    scrub: impl Fn(&str) -> String,
+) {
+    let scrub_path = |path: &mut PathBuf| *path = scrub(&path.to_string_lossy()).into();
+    scrub_path(&mut report.raw_dir);
+    for path in report
+        .summary_json_path
+        .iter_mut()
+        .chain(&mut report.all_screenshots)
+    {
+        scrub_path(path);
+    }
+    for verdict in &mut report.scenarios {
+        verdict.name = scrub(&verdict.name);
+        verdict.status = scrub(&verdict.status);
+        for check in &mut verdict.checks {
+            check.name = scrub(&check.name);
+            check.detail = scrub(&check.detail);
         }
-        for verdict in &mut report.scenarios {
-            verdict.name = scrub(&verdict.name);
-            verdict.status = scrub(&verdict.status);
-            for check in &mut verdict.failed_checks {
-                *check = scrub(check);
-            }
-            for path in verdict.json_path.iter_mut().chain(&mut verdict.screenshots) {
-                scrub_path(path);
-            }
+        for check in &mut verdict.failed_checks {
+            *check = scrub(check);
+        }
+        for path in verdict.json_path.iter_mut().chain(&mut verdict.screenshots) {
+            scrub_path(path);
         }
     }
 }
@@ -579,7 +949,14 @@ mod tests {
         assert_eq!(updated.repo_slug, old.repo_slug);
         assert_eq!(updated.run_url, old.run_url);
         assert_eq!(updated.total_bytes, 6);
-        assert_eq!(Index(index_path.clone()).list(Some(&project)).len(), 1);
+        assert_eq!(Index(index_path.clone()).try_list(Some(&project))?.len(), 1);
+        // Index stores compact summaries with files stripped while sidecar stores full detail.
+        let summary_index = Index(index_path.clone()).try_list(Some(&project))?;
+        assert!(summary_index[0].files.is_empty());
+        let detail = Index(index_path.clone())
+            .load_detail(&old.id, None)?
+            .unwrap();
+        assert_eq!(detail.files.len(), 1);
 
         let manual = |dir: &Path| {
             scan_bundle_dir(RegisterBundleMeta {
@@ -591,19 +968,51 @@ mod tests {
         assert_eq!(manual(&first)?.id, manual_id);
         assert_ne!(manual(&second)?.id, manual_id);
 
-        for n in 1..=BUNDLE_LIMIT {
+        // Fair per-project retention: one noisy repo with 50 bundles must not evict quiet repo's bundles.
+        let noisy = temp.path().join("noisy");
+        let quiet = temp.path().join("quiet");
+        fs::create_dir(&noisy)?;
+        fs::create_dir(&quiet)?;
+        let base_time = updated.pulled_at;
+        index.upsert(ArtifactBundle {
+            id: "quiet-1".into(),
+            project_path: quiet.clone(),
+            root_dir: first.clone(),
+            pulled_at: base_time,
+            ..ArtifactBundle::default()
+        })?;
+        for n in 1..=50 {
             index.upsert(ArtifactBundle {
-                id: n.to_string(),
+                id: format!("noisy-{n}"),
+                project_path: noisy.clone(),
                 root_dir: first.clone(),
-                pulled_at: updated.pulled_at + chrono::TimeDelta::seconds(n as i64),
+                pulled_at: base_time + chrono::TimeDelta::seconds(n as i64),
                 ..ArtifactBundle::default()
             })?;
         }
-        let bundles = index.list(None);
-        assert_eq!(bundles.len(), BUNDLE_LIMIT);
-        assert_eq!(bundles[0].id, "80");
-        assert_eq!(bundles.last().unwrap().id, "1");
-        assert!(index.list(Some(&project)).is_empty());
+        let noisy_kept = index.try_list(Some(&noisy))?;
+        assert_eq!(noisy_kept.len(), 50);
+        assert_eq!(index.try_list(Some(&quiet))?.len(), 1);
+
+        // Across many projects hitting BUNDLE_LIMIT, noisy repos trim first and quiet repos retain protected bundles.
+        for proj_idx in 0..10 {
+            let p = temp.path().join(format!("p-{proj_idx}"));
+            fs::create_dir_all(&p)?;
+            for run_idx in 0..20 {
+                index.upsert(ArtifactBundle {
+                    id: format!("p{proj_idx}-{run_idx}"),
+                    project_path: p.clone(),
+                    root_dir: first.clone(),
+                    pulled_at: base_time + chrono::TimeDelta::seconds(1000 + (proj_idx * 20 + run_idx) as i64),
+                    ..ArtifactBundle::default()
+                })?;
+            }
+        }
+        let all = index.try_list(None)?;
+        assert_eq!(all.len(), BUNDLE_LIMIT);
+        assert!(!index.details_dir().join("noisy-1.json").exists());
+        assert!(index.try_list(Some(&noisy))?.len() <= PER_PROJECT_CAP);
+        assert_eq!(index.try_list(Some(&quiet))?.len(), 1);
 
         let missing = temp.path().join("missing");
         fs::create_dir(&missing)?;
@@ -616,9 +1025,10 @@ mod tests {
         })?;
         fs::remove_dir(missing)?;
         let before = fs::read(&index_path)?;
-        assert!(!index.list(None)[0].exists);
+        assert!(!index.try_list(None)?[0].exists);
         assert_eq!(fs::read(&index_path)?, before);
         assert_eq!(index.prune()?, 1);
+        assert!(!index.details_dir().join("missing.json").exists());
         assert_eq!(index.prune()?, 0);
         assert_eq!(fs::read_to_string(first.join("keep.txt"))?, "first");
         assert_eq!(fs::read_to_string(second.join("keep.txt"))?, "second");
@@ -750,11 +1160,55 @@ mod tests {
             .collect();
         scrub_bundle(&mut bundle, |text| sanitize_env(text, &values));
         let index = Index(root.join("artifact-index.json"));
-        index.upsert(bundle)?;
-        let stored = fs::read_to_string(index.0)?;
-        assert!(!stored.contains("fixture-report-token"));
-        assert!(stored.contains("failed with [REDACTED]"));
-        assert!(stored.contains("\"status\": \"[REDACTED]\""));
+        let saved = index.upsert(bundle)?;
+        let stored_index = fs::read_to_string(&index.0)?;
+        assert!(!stored_index.contains("fixture-report-token"));
+        assert!(!stored_index.contains('\n'));
+        assert!(stored_index.contains("\"headless_summary\""));
+        let detail_path = index.detail_path(&saved.id).unwrap();
+        let stored_detail = fs::read_to_string(&detail_path)?;
+        assert!(!stored_detail.contains("fixture-report-token"));
+        assert!(stored_detail.contains("failed with [REDACTED]"));
+        let parsed: ArtifactBundle = serde_json::from_str(&stored_detail)?;
+        assert_eq!(
+            parsed.headless_report.unwrap().scenarios[0].status,
+            "[REDACTED]"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_monolithic_index_once_into_compact_index_and_sidecars() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let files = root.join("files");
+        fs::create_dir(&files)?;
+        fs::write(
+            files.join("hub-headless-summary.json"),
+            r#"{"result":"PASS","scenarios":[{"scenario":"render","status":"PASS","checks":"1/1"}]}"#,
+        )?;
+        let mut legacy = scan_bundle_dir(RegisterBundleMeta {
+            project_path: root.into(),
+            root_dir: files,
+            run_id: 99,
+            ..RegisterBundleMeta::default()
+        })?;
+        // Simulate a legacy monolithic entry with pretty-printed inline files + headless_report.
+        legacy.headless_summary = None;
+        let index_path = root.join("artifact-index.json");
+        config::write_json_atomic(&index_path, &vec![legacy.clone()])?;
+        let index = Index(index_path.clone());
+        let summaries = index.try_list(None)?;
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].files.is_empty());
+        assert!(summaries[0].headless_report.is_none());
+        assert!(summaries[0].headless_summary.as_ref().unwrap().overall_pass);
+        assert!(index.detail_path(&legacy.id).unwrap().is_file());
+        let compact = fs::read_to_string(&index_path)?;
+        assert!(!compact.contains('\n'));
+        let detail = index.load_detail(&legacy.id, None)?.unwrap();
+        assert_eq!(detail.files.len(), 1);
+        assert!(detail.headless_report.unwrap().overall_pass);
         Ok(())
     }
 }

@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use stratos_core::{
     activity::{ActiveAgentOp, AgentEvent},
-    config,
     model::{
         ArtifactBundle, ArtifactTextPreview, HubHealth, OnboardResult, ProjectSnapshot, PullResult,
         R2UsageReport, RunDetail, RunSummary, StratosConfig,
@@ -118,21 +117,27 @@ pub struct LiveOpEntry {
     pub note: String,
 }
 
-/// Bounded LRU GPU texture cache so browsing dozens of 1080p/4K MC StudioShots
-/// stays ultra-crisp and never bloats RAM/VRAM.
+/// Bounded LRU GPU texture cache with both entry and RGBA byte budgets so browsing
+/// dozens of 1080p/4K MC StudioShots stays crisp and never bloats RAM/VRAM.
 pub struct ImageCache {
     max_entries: usize,
+    max_bytes: usize,
+    bytes_used: usize,
     order: VecDeque<PathBuf>,
+    sizes: HashMap<PathBuf, usize>,
     textures: HashMap<PathBuf, TextureHandle>,
     pending: HashMap<PathBuf, Instant>,
     failed: HashMap<PathBuf, String>,
 }
 
 impl ImageCache {
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries,
+            max_bytes,
+            bytes_used: 0,
             order: VecDeque::new(),
+            sizes: HashMap::new(),
             textures: HashMap::new(),
             pending: HashMap::new(),
             failed: HashMap::new(),
@@ -164,28 +169,192 @@ impl ImageCache {
     }
 
     pub fn insert_decoded(&mut self, ctx: &egui::Context, path: PathBuf, image: ColorImage) {
+        let incoming = image.width().saturating_mul(image.height()).saturating_mul(4);
         self.pending.remove(&path);
         self.failed.remove(&path);
 
-        if !self.textures.contains_key(&path) {
-            while self.textures.len() >= self.max_entries {
-                if let Some(evict) = self.order.pop_front() {
-                    self.textures.remove(&evict);
-                } else {
-                    break;
-                }
+        if let Some(old_bytes) = self.sizes.remove(&path) {
+            self.bytes_used = self.bytes_used.saturating_sub(old_bytes);
+            self.textures.remove(&path);
+            if let Some(pos) = self.order.iter().position(|p| p == &path) {
+                self.order.remove(pos);
             }
-            self.order.push_back(path.clone());
+        }
+
+        while !self.order.is_empty()
+            && (self.bytes_used.saturating_add(incoming) > self.max_bytes
+                || self.textures.len() >= self.max_entries)
+        {
+            if let Some(evict) = self.order.pop_front() {
+                self.textures.remove(&evict);
+                if let Some(evict_bytes) = self.sizes.remove(&evict) {
+                    self.bytes_used = self.bytes_used.saturating_sub(evict_bytes);
+                }
+            } else {
+                break;
+            }
         }
 
         let name = format!("shot:{}", path.display());
         let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
+        self.order.push_back(path.clone());
+        self.sizes.insert(path.clone(), incoming);
+        self.bytes_used = self.bytes_used.saturating_add(incoming);
         self.textures.insert(path, handle);
     }
 
     pub fn insert_failed(&mut self, path: PathBuf, err: String) {
         self.pending.remove(&path);
         self.failed.insert(path, err);
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.sizes.clear();
+        self.textures.clear();
+        self.pending.clear();
+        self.failed.clear();
+        self.bytes_used = 0;
+    }
+
+    #[cfg(test)]
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.textures.len()
+    }
+}
+
+/// Memoized line-filter result for GitHub run logs (avoids scanning 20k lines every frame).
+#[derive(Debug, Default)]
+pub struct FilteredLineCache {
+    key: (u64, usize, String, bool),
+    pub indices: Vec<usize>,
+}
+
+impl FilteredLineCache {
+    pub fn clear(&mut self) {
+        self.key = (0, 0, String::new(), false);
+        self.indices.clear();
+    }
+
+    pub fn get_or_compute(
+        &mut self,
+        run_id: u64,
+        lines: &[String],
+        query: &str,
+        errors_only: bool,
+    ) -> &[usize] {
+        let trimmed = query.trim();
+        let hit = !self.indices.is_empty()
+            || (self.key.0 == run_id && self.key.1 == lines.len());
+        let key_matches = hit
+            && self.key.0 == run_id
+            && self.key.1 == lines.len()
+            && self.key.2 == trimmed
+            && self.key.3 == errors_only;
+        if !key_matches {
+            let q = trimmed.to_lowercase();
+            self.indices = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| {
+                    if !errors_only && q.is_empty() {
+                        return true;
+                    }
+                    let low = line.to_lowercase();
+                    if errors_only {
+                        let keep = low.contains("error")
+                            || low.contains("fail")
+                            || low.contains("warn")
+                            || low.contains("from-cache")
+                            || low.contains("sccache")
+                            || low.contains("汇总")
+                            || low.contains("pass");
+                        if !keep {
+                            return false;
+                        }
+                    }
+                    q.is_empty() || low.contains(&q)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            self.key = (run_id, lines.len(), trimmed.to_owned(), errors_only);
+        }
+        &self.indices
+    }
+}
+
+/// Memoized line-span index and filter result for artifact text previews.
+#[derive(Debug, Default)]
+pub struct TextFilterCache {
+    key: (PathBuf, u64, String),
+    content_key: (PathBuf, u64),
+    line_ranges: Vec<(usize, usize)>,
+    pub indices: Vec<usize>,
+}
+
+impl TextFilterCache {
+    pub fn clear(&mut self) {
+        self.key = (PathBuf::new(), 0, String::new());
+        self.content_key = (PathBuf::new(), 0);
+        self.line_ranges.clear();
+        self.indices.clear();
+    }
+
+    pub fn update<'a>(
+        &'a mut self,
+        path: &Path,
+        total_bytes: u64,
+        content: &str,
+        query: &str,
+    ) -> (&'a [usize], &'a [(usize, usize)]) {
+        if self.content_key.0 != path
+            || self.content_key.1 != total_bytes
+            || (self.line_ranges.is_empty() && !content.is_empty())
+        {
+            self.line_ranges.clear();
+            if !content.is_empty() {
+                let mut start = 0usize;
+                for chunk in content.split('\n') {
+                    let raw_len = chunk.len();
+                    let line = chunk.strip_suffix('\r').unwrap_or(chunk);
+                    self.line_ranges.push((start, start + line.len()));
+                    start += raw_len + 1;
+                }
+                if content.ends_with('\n') {
+                    self.line_ranges.pop();
+                }
+            }
+            self.content_key = (path.to_path_buf(), total_bytes);
+            self.key = (PathBuf::new(), 0, String::new());
+        }
+
+        let trimmed = query.trim();
+        let key_matches = self.key.0 == path
+            && self.key.1 == total_bytes
+            && self.key.2 == trimmed
+            && !(self.indices.is_empty() && !self.line_ranges.is_empty() && trimmed.is_empty());
+        if !key_matches {
+            if trimmed.is_empty() {
+                self.indices = (0..self.line_ranges.len()).collect();
+            } else {
+                let q = trimmed.to_lowercase();
+                self.indices = self
+                    .line_ranges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(s, e))| content[s..e].to_lowercase().contains(&q))
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+            self.key = (path.to_path_buf(), total_bytes, trimmed.to_owned());
+        }
+
+        (&self.indices, &self.line_ranges)
     }
 }
 
@@ -243,10 +412,12 @@ pub struct AppState {
     pub config: StratosConfig,
     pub health: Option<HubHealth>,
     pub r2_report: Option<R2UsageReport>,
+    pub r2_error: Option<String>,
     pub r2_loading: bool,
 
     pub projects: Vec<ProjectSnapshot>,
     pub fleet_loading: bool,
+    pub fleet_generation: u64,
     pub refreshing_paths: HashMap<PathBuf, Instant>,
 
     pub search: String,
@@ -267,18 +438,28 @@ pub struct AppState {
     pub latest_run_details: HashMap<PathBuf, RunDetail>,
     pub log_filter: String,
     pub log_errors_only: bool,
+    pub log_filter_cache: FilteredLineCache,
 
-    // Artifacts vault (live-synced across Agent CLI & GUI) + MC StudioShot preview
+    // Artifacts vault (compact summaries + on-demand detail) + MC StudioShot preview
     pub artifact_bundles: Vec<ArtifactBundle>,
+    pub latest_bundle_by_project: HashMap<PathBuf, usize>,
     pub selected_bundle_id: Option<String>,
+    pub selected_bundle_detail: Option<ArtifactBundle>,
+    pub bundle_detail_seq: u64,
+    pub bundle_detail_loading: bool,
+    pub bundle_detail_error: Option<(String, String)>,
+    pub artifacts_index_seq: u64,
+    pub bundle_list_search: String,
     pub artifact_project_filter: Option<PathBuf>,
     pub artifact_view_tab: ArtifactViewTab,
     pub artifact_search: String,
+    pub artifact_images_reverse: bool,
     pub selected_preview_file: Option<PathBuf>,
     pub text_preview: Option<ArtifactTextPreview>,
     pub text_preview_loading: bool,
     pub text_preview_error: Option<String>,
     pub text_preview_filter: String,
+    pub text_filter_cache: TextFilterCache,
     pub pulled_by_project: HashMap<PathBuf, PullResult>,
     pub pull_busy: bool,
     pub images: ImageCache,
@@ -319,9 +500,11 @@ impl AppState {
             config,
             health: None,
             r2_report: None,
+            r2_error: None,
             r2_loading: false,
             projects: Vec::new(),
             fleet_loading: false,
+            fleet_generation: 0,
             refreshing_paths: HashMap::new(),
             search: String::new(),
             selected_project: None,
@@ -335,20 +518,30 @@ impl AppState {
             latest_run_details: HashMap::new(),
             log_filter: String::new(),
             log_errors_only: false,
+            log_filter_cache: FilteredLineCache::default(),
             artifact_bundles: Vec::new(),
+            latest_bundle_by_project: HashMap::new(),
             selected_bundle_id: None,
+            selected_bundle_detail: None,
+            bundle_detail_seq: 0,
+            bundle_detail_loading: false,
+            bundle_detail_error: None,
+            artifacts_index_seq: 0,
+            bundle_list_search: String::new(),
             artifact_project_filter: None,
             artifact_view_tab: ArtifactViewTab::Auto,
             artifact_search: String::new(),
+            artifact_images_reverse: false,
             selected_preview_file: None,
             text_preview: None,
             text_preview_loading: false,
             text_preview_error: None,
             text_preview_filter: String::new(),
+            text_filter_cache: TextFilterCache::default(),
             pulled_by_project: HashMap::new(),
             pull_busy: false,
-            images: ImageCache::new(12),
-            thumbs: ImageCache::new(64),
+            images: ImageCache::new(8, 64 * 1024 * 1024),
+            thumbs: ImageCache::new(96, 32 * 1024 * 1024),
             lightbox: None,
             live_ops: Vec::new(),
             agent_active_ops: Vec::new(),
@@ -392,29 +585,59 @@ impl AppState {
         if changed {
             self.selected_run_id = None;
             self.run_detail = None;
+            self.log_filter_cache.clear();
             if let Some(snap) = self.projects.iter().find(|p| p.path == path).cloned() {
                 self.form.sync_from_project(&snap);
             }
         }
     }
 
-    pub fn bundles_for_project(&self, project_path: &Path) -> Vec<&ArtifactBundle> {
+    pub fn is_project_pinned(&self, project_path: &Path) -> bool {
+        self.config
+            .projects
+            .iter()
+            .any(|e| e.pinned && e.path == project_path)
+    }
+
+    pub fn is_viewing_artifacts(&self) -> bool {
+        self.nav == NavSection::Artifacts
+            || (self.nav == NavSection::Fleet && self.inspector_tab == InspectorTab::Artifacts)
+    }
+
+    pub fn set_artifact_bundles(&mut self, bundles: Vec<ArtifactBundle>) {
+        let mut latest: HashMap<PathBuf, usize> = HashMap::new();
+        for (idx, bundle) in bundles.iter().enumerate() {
+            match latest.get(&bundle.project_path) {
+                Some(&prev_idx) if bundles[prev_idx].pulled_at >= bundle.pulled_at => {}
+                _ => {
+                    latest.insert(bundle.project_path.clone(), idx);
+                }
+            }
+        }
+        self.latest_bundle_by_project = latest;
+        self.artifact_bundles = bundles;
+    }
+
+    pub fn bundle_indices_for_project(&self, project_path: &Path) -> Vec<usize> {
         self.artifact_bundles
             .iter()
-            .filter(|b| config::same_path(&b.project_path, project_path))
+            .enumerate()
+            .filter_map(|(idx, b)| (b.project_path == project_path).then_some(idx))
             .collect()
     }
 
     pub fn latest_bundle_for_project(&self, project_path: &Path) -> Option<&ArtifactBundle> {
-        self.artifact_bundles
-            .iter()
-            .find(|b| config::same_path(&b.project_path, project_path))
+        let &idx = self.latest_bundle_by_project.get(project_path)?;
+        self.artifact_bundles.get(idx)
     }
 
-    pub fn select_artifact_bundle(&mut self, id: String) {
+    pub fn select_artifact_bundle(&mut self, id: String) -> bool {
         let changed = self.selected_bundle_id.as_deref() != Some(id.as_str());
         self.selected_bundle_id = Some(id);
         if changed {
+            self.selected_bundle_detail = None;
+            self.bundle_detail_loading = false;
+            self.bundle_detail_error = None;
             self.artifact_view_tab = ArtifactViewTab::Auto;
             self.artifact_search.clear();
             self.selected_preview_file = None;
@@ -422,7 +645,9 @@ impl AppState {
             self.text_preview_loading = false;
             self.text_preview_error = None;
             self.text_preview_filter.clear();
+            self.text_filter_cache.clear();
         }
+        changed
     }
 
     pub fn jump_to_project_artifacts(&mut self, project_path: PathBuf) {
@@ -434,5 +659,91 @@ impl AppState {
             self.select_artifact_bundle(bundle_id);
         }
         self.nav = NavSection::Artifacts;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    #[test]
+    fn image_cache_evicts_by_byte_budget_and_clears() {
+        let ctx = egui::Context::default();
+        // Each 10x10 RGBA image = 400 bytes; budget 900 bytes holds at most 2.
+        let mut cache = ImageCache::new(10, 900);
+        let mk = || ColorImage::new([10, 10], egui::Color32::WHITE);
+
+        cache.insert_decoded(&ctx, PathBuf::from("a.png"), mk());
+        cache.insert_decoded(&ctx, PathBuf::from("b.png"), mk());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes_used(), 800);
+
+        // Touch a.png so b.png becomes LRU.
+        assert!(cache.get(Path::new("a.png")).is_some());
+        cache.insert_decoded(&ctx, PathBuf::from("c.png"), mk());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes_used(), 800);
+        assert!(cache.get(Path::new("a.png")).is_some());
+        assert!(cache.get(Path::new("b.png")).is_none());
+        assert!(cache.get(Path::new("c.png")).is_some());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes_used(), 0);
+    }
+
+    #[test]
+    fn latest_bundle_map_and_select_reset_detail() {
+        let mut state = AppState::new(StratosConfig::default());
+        let proj = PathBuf::from("/tmp/demo-proj");
+        let now = Utc::now();
+        state.set_artifact_bundles(vec![
+            ArtifactBundle {
+                id: "old".to_owned(),
+                project_path: proj.clone(),
+                pulled_at: now - ChronoDuration::seconds(60),
+                ..ArtifactBundle::default()
+            },
+            ArtifactBundle {
+                id: "new".to_owned(),
+                project_path: proj.clone(),
+                pulled_at: now,
+                ..ArtifactBundle::default()
+            },
+        ]);
+        assert_eq!(state.latest_bundle_for_project(&proj).map(|b| b.id.as_str()), Some("new"));
+        assert_eq!(state.bundle_indices_for_project(&proj), vec![0, 1]);
+
+        assert!(state.select_artifact_bundle("new".to_owned()));
+        assert!(!state.select_artifact_bundle("new".to_owned()));
+        state.selected_bundle_detail = Some(ArtifactBundle {
+            id: "new".to_owned(),
+            ..ArtifactBundle::default()
+        });
+        assert!(state.select_artifact_bundle("old".to_owned()));
+        assert!(state.selected_bundle_detail.is_none());
+    }
+
+    #[test]
+    fn filtered_line_and_text_caches_match_expected_indices() {
+        let mut log_cache = FilteredLineCache::default();
+        let lines = vec![
+            "ok line".to_owned(),
+            "WARN: minor issue".to_owned(),
+            "ERROR: build failed".to_owned(),
+        ];
+        assert_eq!(log_cache.get_or_compute(1, &lines, "", true), &[1, 2]);
+        assert_eq!(log_cache.get_or_compute(1, &lines, "failed", true), &[2]);
+        assert_eq!(log_cache.get_or_compute(1, &lines, "", false), &[0, 1, 2]);
+
+        let mut text_cache = TextFilterCache::default();
+        let content = "alpha\r\nbeta gamma\nDELTA\n";
+        let (idx, ranges) = text_cache.update(Path::new("a.json"), content.len() as u64, content, "gamma");
+        assert_eq!(idx, &[1]);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(&content[ranges[0].0..ranges[0].1], "alpha");
+        assert_eq!(&content[ranges[1].0..ranges[1].1], "beta gamma");
+        assert_eq!(&content[ranges[2].0..ranges[2].1], "DELTA");
     }
 }

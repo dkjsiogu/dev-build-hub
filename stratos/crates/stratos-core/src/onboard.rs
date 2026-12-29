@@ -1,28 +1,28 @@
-//! Bridge to the hub's workflow generator. Secrets are parsed as data, never sourced as shell.
+//! Pure-Rust standalone workflow generator for dev-build-hub consumers.
+//! Secrets are parsed as literal data, never sourced or evaluated by a shell.
 
 use crate::{
-    config::{is_hub_root, write_atomic},
+    config::{default_env_path, write_atomic},
     detect::{
         detect_project, detect_workflows, ecosystem_at, has_custom_pipeline, inspect_git, makefile,
-        nested_builds,
+        nested_builds, read_git_origin_slug, valid_slug,
     },
     github,
-    model::{Ecosystem, OnboardRequest, OnboardResult, WorkflowKind},
+    model::{Ecosystem, OnboardRequest, OnboardResult},
     process::{capture, COMMAND_TIMEOUT, OUTPUT_LIMIT},
     r2,
-    secrets::{load_env_file, sanitize_env, EnvValues, R2Credentials},
+    secrets::{load_env_file, sanitize_env, EnvValues, R2Credentials, SecretValue},
 };
 use anyhow::{bail, Context, Result};
-use regex::Regex;
+use chrono::Utc;
 use std::{
     fs, io,
-    path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    path::{Component, Path},
     time::Duration,
 };
 use tokio::process::Command;
 
-static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+pub const DEFAULT_HUB_REPO: &str = "dkjsiogu/dev-build-hub";
 
 fn safe_yaml_scalar(value: &str) -> bool {
     !value.contains('\'') && !value.contains("${{") && !value.chars().any(char::is_control)
@@ -51,28 +51,11 @@ fn no_symlink(path: &Path, directory: bool) -> Result<()> {
     }
 }
 
-fn planned_files(kind: &str, headless: bool) -> Vec<String> {
-    let names: &[WorkflowKind] = match (kind, headless) {
-        ("mc", true) => &[
-            WorkflowKind::HubBuild,
-            WorkflowKind::HubWarm,
-            WorkflowKind::HubHeadless,
-        ],
-        ("mc", false) => &[WorkflowKind::HubBuild, WorkflowKind::HubWarm],
-        ("rust", _) => &[WorkflowKind::HubRust],
-        ("cpp", _) => &[WorkflowKind::HubCpp],
-        _ => &[],
-    };
-    names
-        .iter()
-        .filter_map(|kind| kind.file_name())
-        .map(|name| format!(".github/workflows/{name}"))
-        .collect()
-}
-
 pub(crate) fn pipeline_advice(kind: Ecosystem) -> String {
     let workflow = reusable_workflow(kind);
-    format!("Keep your custom pipeline: call {workflow} from the existing build job with upload-artifacts: true and secrets: inherit; downstream jobs can download the build artifacts.")
+    format!(
+        "Keep your custom pipeline: call {workflow} from the existing build job with upload-artifacts: true and secrets: inherit; downstream jobs can download the build artifacts."
+    )
 }
 
 fn reusable_workflow(kind: Ecosystem) -> &'static str {
@@ -84,7 +67,10 @@ fn reusable_workflow(kind: Ecosystem) -> &'static str {
     }
 }
 
-pub(crate) fn preview_nested_pipeline(request: &OnboardRequest) -> Option<OnboardResult> {
+pub(crate) fn preview_nested_pipeline_for_hub(
+    request: &OnboardRequest,
+    hub_repo: &str,
+) -> Option<OnboardResult> {
     if request.project_path.is_some()
         || (!request.dry_run && request.kind.is_some())
         || ecosystem_at(&request.dir) != Ecosystem::Unknown
@@ -93,7 +79,9 @@ pub(crate) fn preview_nested_pipeline(request: &OnboardRequest) -> Option<Onboar
         return None;
     }
     let nested = nested_builds(&request.dir);
-    let advice = "Keep your existing pipeline: replace its build job with the matching dkjsiogu/dev-build-hub/.github/workflows/reusable-*.yml@v1, set with.project-path to the build directory, and use secrets: inherit. To preview a standalone workflow instead, pass --project-path <directory>.";
+    let advice = format!(
+        "Keep your existing pipeline: replace its build job with the matching {hub_repo}/.github/workflows/reusable-*.yml@v1, set with.project-path to the build directory, and use secrets: inherit. To preview a standalone workflow instead, pass --project-path <directory>."
+    );
     let mut output =
         String::from("Custom multi-job CI detected; no workflows will be generated.\n");
     if nested.is_empty() {
@@ -108,86 +96,299 @@ pub(crate) fn preview_nested_pipeline(request: &OnboardRequest) -> Option<Onboar
             ));
         }
     }
-    output.push_str(advice);
+    output.push_str(&advice);
     Some(OnboardResult {
         dry_run: true,
         success: true,
         detected_kind: Ecosystem::MultiJob.tag().into(),
         planned_files: Vec::new(),
         output,
-        multi_job_advice: Some(advice.into()),
+        multi_job_advice: Some(advice),
         warmpack_in_r2: None,
     })
 }
 
-fn inject_apt_packages(text: &str, detected: &[String]) -> String {
-    if detected.is_empty() {
-        return text.to_owned();
+fn hub_repo_line(hub_repo: &str) -> String {
+    if hub_repo == DEFAULT_HUB_REPO {
+        String::new()
+    } else {
+        format!("      hub-repository: '{hub_repo}'\n")
     }
-    let trailing_newline = text.ends_with('\n');
-    let mut out = String::with_capacity(text.len() + 64);
-    for (idx, line) in text.lines().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
-        if let Some(rest) = trimmed.strip_prefix("apt-packages:") {
-            let value = rest.trim();
-            if let Some(inner) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-                let mut merged: Vec<String> = inner
-                    .split_ascii_whitespace()
-                    .map(str::to_owned)
-                    .collect();
-                for pkg in detected {
-                    if safe_yaml_scalar(pkg) && !merged.iter().any(|existing| existing == pkg) {
-                        merged.push(pkg.clone());
-                    }
-                }
-                out.push_str(&format!("{indent}apt-packages: '{}'", merged.join(" ")));
-                continue;
-            }
-        }
-        out.push_str(line);
-    }
-    if trailing_newline {
-        out.push('\n');
-    }
-    out
 }
 
-fn generate_make_settings(text: &str, directory: &str, apt: &[String], embedded: bool) -> String {
-    let mut output = String::new();
-    let mut packages = apt.to_vec();
-    packages.push("make".into());
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
-        if trimmed.starts_with("cmake-args:") {
-            output.push_str(&format!(
-                "{indent}custom-commands: 'make -C {directory} -j$(nproc)'\n"
-            ));
-            if embedded {
-                output.push_str(&format!("{indent}use-lld: false\n"));
-            }
-        } else if trimmed.starts_with("run-ctest:") {
-            output.push_str(&format!("{indent}run-ctest: false\n"));
-        } else if trimmed.starts_with("apt-packages:") {
-            output.push_str(&format!("{indent}apt-packages: '{}'\n", packages.join(" ")));
-        } else if embedded && trimmed.starts_with("use-lld:") {
-            continue;
-        } else {
-            output.push_str(line);
-            output.push('\n');
-        }
-    }
-    output
+struct RenderTarget<'a> {
+    hub_repo: &'a str,
+    project_name: &'a str,
+    project_path: &'a str,
 }
 
-async fn configure_secrets(dir: &Path, kind: &str, values: &EnvValues, output: &mut String) {
-    let Some(slug) = inspect_git(dir).await.remote_slug else {
+fn render_mc_workflows(
+    target: &RenderTarget<'_>,
+    tasks: &str,
+    java_ver: &str,
+    scope: &str,
+    with_headless: bool,
+    headless_prefix: &str,
+) -> Vec<(String, String)> {
+    let &RenderTarget {
+        hub_repo,
+        project_name,
+        project_path,
+    } = target;
+    let date = Utc::now().format("%Y-%m-%d");
+    let repo_line = hub_repo_line(hub_repo);
+    let build_yml = format!(
+        "# Generated by stratos ({date})\n\
+name: build (dev-build-hub)\n\
+\n\
+on:\n\
+  push:\n\
+  pull_request:\n\
+  workflow_dispatch:\n\
+\n\
+concurrency:\n\
+  group: hub-build-${{{{ github.ref }}}}\n\
+  cancel-in-progress: true\n\
+\n\
+jobs:\n\
+  build:\n\
+    uses: {hub_repo}/.github/workflows/reusable-build.yml@v1\n\
+    with:\n\
+{repo_line}      gradle-tasks: '{tasks}'\n\
+      java-version: '{java_ver}'\n\
+      cache-scope: '{scope}'\n\
+      project-path: '{project_path}'\n\
+      artifact-name: '{project_name}'\n\
+    secrets: inherit\n"
+    );
+    let warm_yml = format!(
+        "# Generated by stratos ({date})\n\
+name: warm-cache (dev-build-hub)\n\
+\n\
+on:\n\
+  schedule:\n\
+    - cron: '0 18 * * 0'\n\
+  workflow_dispatch:\n\
+\n\
+concurrency:\n\
+  group: hub-warm\n\
+  cancel-in-progress: false\n\
+\n\
+jobs:\n\
+  warm:\n\
+    uses: {hub_repo}/.github/workflows/reusable-warm-cache.yml@v1\n\
+    with:\n\
+{repo_line}      warm-tasks: 'classes'\n\
+      java-version: '{java_ver}'\n\
+      cache-scope: '{scope}'\n\
+      project-path: '{project_path}'\n\
+      save-warmpack: true\n\
+    secrets: inherit\n"
+    );
+    let mut files = vec![
+        (".github/workflows/hub-build.yml".to_owned(), build_yml),
+        (".github/workflows/hub-warm.yml".to_owned(), warm_yml),
+    ];
+    if with_headless {
+        let headless_yml = format!(
+            "# Generated by stratos ({date})\n\
+name: headless-verify (dev-build-hub)\n\
+\n\
+on:\n\
+  workflow_dispatch:\n\
+    inputs:\n\
+      scenarios:\n\
+        description: Scenario names (space or comma separated)\n\
+        required: true\n\
+        default: 'coreStudioShot'\n\
+      props:\n\
+        description: Extra -D properties (one key=value per line, optional)\n\
+        required: false\n\
+        default: ''\n\
+      artifact_name:\n\
+        description: Screenshot and report artifact name\n\
+        required: false\n\
+        default: '{project_name}-headless'\n\
+\n\
+concurrency:\n\
+  group: hub-headless-${{{{ github.ref }}}}-${{{{ inputs.artifact_name || '{project_name}-headless' }}}}\n\
+  cancel-in-progress: true\n\
+\n\
+jobs:\n\
+  headless:\n\
+    uses: {hub_repo}/.github/workflows/reusable-headless.yml@v1\n\
+    with:\n\
+{repo_line}      scenarios: ${{{{ inputs.scenarios }}}}\n\
+      scenario-prop-prefix: '{headless_prefix}'\n\
+      props: ${{{{ inputs.props }}}}\n\
+      java-version: '{java_ver}'\n\
+      project-path: '{project_path}'\n\
+      artifact-name: ${{{{ inputs.artifact_name || '{project_name}-headless' }}}}\n\
+    secrets: inherit\n"
+        );
+        files.push((
+            ".github/workflows/hub-headless.yml".to_owned(),
+            headless_yml,
+        ));
+    }
+    files
+}
+
+fn render_rust_workflow(
+    hub_repo: &str,
+    project_name: &str,
+    project_path: &str,
+    push_branch: &str,
+    apt_deps: &[String],
+) -> String {
+    let date = Utc::now().format("%Y-%m-%d");
+    let repo_line = hub_repo_line(hub_repo);
+    let apt = apt_deps.join(" ");
+    format!(
+        "# Generated by stratos ({date})\n\
+name: rust (dev-build-hub)\n\
+\n\
+on:\n\
+  push:\n\
+    branches: [{push_branch}]\n\
+  pull_request:\n\
+  workflow_dispatch:\n\
+    inputs:\n\
+      release:\n\
+        description: Build optimized fat-LTO release and upload artifacts\n\
+        type: boolean\n\
+        default: false\n\
+\n\
+concurrency:\n\
+  group: hub-rust-${{{{ github.ref }}}}\n\
+  cancel-in-progress: true\n\
+\n\
+jobs:\n\
+  rust:\n\
+    uses: {hub_repo}/.github/workflows/reusable-rust.yml@v1\n\
+    with:\n\
+{repo_line}      project-path: '{project_path}'\n\
+      toolchain: 'stable'\n\
+      apt-packages: '{apt}'\n\
+      cargo-commands: |\n\
+        cargo test --workspace\n\
+        ${{{{ inputs.release && 'cargo build --workspace --release' || 'cargo clippy --workspace --all-targets' }}}}\n\
+      release-optimize: true\n\
+      upload-artifacts: ${{{{ inputs.release || false }}}}\n\
+      artifact-path: 'target/release/*'\n\
+      artifact-name: '{project_name}-release'\n\
+    secrets: inherit\n"
+    )
+}
+
+fn render_cpp_workflow(
+    target: &RenderTarget<'_>,
+    push_branch: &str,
+    apt_deps: &[String],
+    is_embedded: bool,
+    toolchain_file: Option<&str>,
+    make_dir: Option<&str>,
+) -> String {
+    let &RenderTarget {
+        hub_repo,
+        project_name,
+        project_path,
+    } = target;
+    let date = Utc::now().format("%Y-%m-%d");
+    let repo_line = hub_repo_line(hub_repo);
+    let mut pkgs = apt_deps.to_vec();
+    if make_dir.is_some() && !pkgs.iter().any(|p| p == "make") {
+        pkgs.push("make".to_owned());
+    }
+    let apt = pkgs.join(" ");
+    let run_ctest = if is_embedded || make_dir.is_some() {
+        "false"
+    } else {
+        "true"
+    };
+    let build_spec = if let Some(directory) = make_dir {
+        let mut s = format!("      custom-commands: 'make -C {directory} -j$(nproc)'\n");
+        if is_embedded {
+            s.push_str("      use-lld: false\n");
+        }
+        s
+    } else {
+        let cmake_args = toolchain_file
+            .map(|tf| format!("-DCMAKE_TOOLCHAIN_FILE={tf}"))
+            .unwrap_or_default();
+        let mut s = format!("      cmake-args: '{cmake_args}'\n");
+        if is_embedded {
+            s.push_str("      use-lld: false\n");
+        }
+        s
+    };
+    format!(
+        "# Generated by stratos ({date})\n\
+name: cpp (dev-build-hub)\n\
+\n\
+on:\n\
+  push:\n\
+    branches: [{push_branch}]\n\
+  pull_request:\n\
+  workflow_dispatch:\n\
+\n\
+concurrency:\n\
+  group: hub-cpp-${{{{ github.ref }}}}\n\
+  cancel-in-progress: true\n\
+\n\
+jobs:\n\
+  cpp:\n\
+    uses: {hub_repo}/.github/workflows/reusable-cpp.yml@v1\n\
+    with:\n\
+{repo_line}      project-path: '{project_path}'\n\
+      build-type: 'Release'\n\
+      apt-packages: '{apt}'\n\
+{build_spec}      run-ctest: {run_ctest}\n\
+      artifact-name: '{project_name}-cpp'\n\
+    secrets: inherit\n"
+    )
+}
+
+fn load_credentials(hub_root: Option<&Path>) -> (EnvValues, bool) {
+    let mut values = EnvValues::new();
+    for key in [
+        "R2_ENDPOINT",
+        "R2_BUCKET",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "CACHE_TOKEN",
+        "MC_HUB_CC_KEY",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.is_empty() {
+                values.insert(key.to_owned(), SecretValue::new(val));
+            }
+        }
+    }
+    let env_path = hub_root
+        .map(|root| root.join(".env.local"))
+        .filter(|path| path.is_file())
+        .or_else(|| default_env_path().filter(|path| path.is_file()));
+    let mut invalid = false;
+    if let Some(path) = env_path {
+        match load_env_file(&path) {
+            Ok(file_values) => values.extend(file_values),
+            Err(_) => invalid = true,
+        }
+    }
+    (values, invalid)
+}
+
+/// Configure secrets and return `(slug, true)` if at least one secret was written.
+async fn configure_secrets(
+    slug: Option<&str>,
+    kind: &str,
+    values: &EnvValues,
+    output: &mut String,
+) -> bool {
+    let Some(slug) = slug else {
         output.push_str("\nNo GitHub origin; skipped repository secrets.\n");
-        return;
+        return false;
     };
     let get = |key| {
         values
@@ -209,9 +410,11 @@ async fn configure_secrets(dir: &Path, kind: &str, values: &EnvValues, output: &
             ("MC_HUB_CC_KEY", get("MC_HUB_CC_KEY")),
         ]);
     }
+    let mut wrote = false;
     for (key, value) in bindings {
         if let Some(value) = value.filter(|value| !value.is_empty()) {
-            if github::set_secret(&slug, key, value).await {
+            if github::set_secret(slug, key, value).await {
+                wrote = true;
                 output.push_str(&format!("\nConfigured {key}."));
             } else {
                 output.push_str(&format!(
@@ -221,6 +424,7 @@ async fn configure_secrets(dir: &Path, kind: &str, values: &EnvValues, output: &
         }
     }
     output.push('\n');
+    wrote
 }
 
 async fn commit_generated(dir: &Path, files: &[String]) -> Result<()> {
@@ -281,27 +485,38 @@ async fn commit_generated(dir: &Path, files: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Generate or preview consumer workflows. The script only generates YAML; Rust handles
-/// credential transfer and optional Git operations without shell evaluation.
+/// Generate or preview consumer workflows using the pure-Rust renderer.
+/// Works standalone even when no local hub checkout is present.
 pub async fn onboard(hub_root: &Path, request: OnboardRequest) -> Result<OnboardResult> {
-    onboard_with_client(hub_root, request, None).await
+    let hub_repo = read_git_origin_slug(hub_root).unwrap_or_else(|| DEFAULT_HUB_REPO.to_owned());
+    let (result, _) = onboard_standalone(Some(hub_root), &hub_repo, request, None).await?;
+    Ok(result)
 }
 
-pub(crate) async fn onboard_with_client(
-    hub_root: &Path,
+/// Returns `(result, invalidated_repo_slug)` so the engine can invalidate repo metadata cache
+/// when repository secrets are written.
+pub(crate) async fn onboard_standalone(
+    hub_root: Option<&Path>,
+    default_hub_repo: &str,
     mut request: OnboardRequest,
     client: Option<&reqwest::Client>,
-) -> Result<OnboardResult> {
+) -> Result<(OnboardResult, Option<String>)> {
     let dir = request
         .dir
         .canonicalize()
         .context("Could not open onboarding directory")?;
     request.dir = dir.clone();
-    if let Some(preview) = preview_nested_pipeline(&request) {
-        return Ok(preview);
+    let hub_repo = request
+        .hub_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_hub_repo);
+    if !valid_slug(hub_repo) || !safe_yaml_scalar(hub_repo) {
+        bail!("Invalid hub repository slug; expected owner/repo");
     }
-    if !is_hub_root(hub_root) {
-        bail!("Invalid hub root; configure one with stratos config set-hub");
+    if let Some(preview) = preview_nested_pipeline_for_hub(&request, hub_repo) {
+        return Ok((preview, None));
     }
     let project_path = request.project_path.as_deref().unwrap_or(".");
     if !valid_project_path(project_path) {
@@ -332,7 +547,114 @@ pub(crate) async fn onboard_with_client(
     {
         bail!("Headless and Gradle options require a Minecraft project");
     }
-    let planned_files = planned_files(kind, request.with_headless);
+    if toolchain
+        .detected_apt_deps
+        .iter()
+        .any(|pkg| !safe_yaml_scalar(pkg))
+    {
+        bail!("Detected system packages contain unsupported characters");
+    }
+    if toolchain
+        .toolchain_file
+        .as_deref()
+        .is_some_and(|tf| !safe_yaml_scalar(tf))
+    {
+        bail!("Detected CMake toolchain file contains unsupported characters");
+    }
+
+    let git = inspect_git(&dir).await;
+    let push_branch = git
+        .branch
+        .as_deref()
+        .filter(|b| {
+            !b.is_empty()
+                && safe_yaml_scalar(b)
+                && !b.contains(['[', ']', ',', ' ', '\t', ':'])
+        })
+        .unwrap_or("main");
+
+    let make_directory = if kind == "cpp" && !project.join("CMakeLists.txt").is_file() {
+        makefile(&project).map(|name| match name.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => ".",
+        })
+    } else {
+        None
+    };
+
+    let rendered: Vec<(String, String)> = match kind {
+        "mc" => {
+            let tasks = request.tasks.as_deref().unwrap_or("assemble");
+            if !safe_yaml_scalar(tasks) {
+                bail!("Gradle tasks contain unsupported characters");
+            }
+            let loader = toolchain
+                .loader
+                .as_deref()
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let scope = format!(
+                "mc{}-{loader}{}",
+                toolchain.mc_version.as_deref().unwrap_or("x"),
+                toolchain.loader_version.as_deref().unwrap_or_default()
+            );
+            if !safe_yaml_scalar(&scope) {
+                bail!("Gradle version metadata cannot be represented safely in workflow YAML");
+            }
+            let java_ver = toolchain.java_version.as_deref().unwrap_or("21");
+            let prefix = request
+                .headless_prefix
+                .as_deref()
+                .or(toolchain.mod_id.as_deref())
+                .unwrap_or_default();
+            if !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            {
+                bail!("Invalid headless property prefix");
+            }
+            render_mc_workflows(
+                &RenderTarget {
+                    hub_repo,
+                    project_name: name,
+                    project_path,
+                },
+                tasks,
+                java_ver,
+                &scope,
+                request.with_headless,
+                prefix,
+            )
+        }
+        "rust" => vec![(
+            ".github/workflows/hub-rust.yml".to_owned(),
+            render_rust_workflow(
+                hub_repo,
+                name,
+                project_path,
+                push_branch,
+                &toolchain.detected_apt_deps,
+            ),
+        )],
+        "cpp" => vec![(
+            ".github/workflows/hub-cpp.yml".to_owned(),
+            render_cpp_workflow(
+                &RenderTarget {
+                    hub_repo,
+                    project_name: name,
+                    project_path,
+                },
+                push_branch,
+                &toolchain.detected_apt_deps,
+                toolchain.is_embedded,
+                toolchain.toolchain_file.as_deref(),
+                make_directory,
+            ),
+        )],
+        _ => unreachable!(),
+    };
+
+    let planned_files: Vec<String> = rendered.iter().map(|(path, _)| path.clone()).collect();
     if !request.dry_run {
         no_symlink(&dir.join(".github"), true)?;
         no_symlink(&dir.join(".github/workflows"), true)?;
@@ -342,150 +664,23 @@ pub(crate) async fn onboard_with_client(
     }
     let multi_job_advice =
         has_custom_pipeline(&detect_workflows(&dir)).then(|| pipeline_advice(ecosystem));
-    let make_directory = if kind == "cpp" && !project.join("CMakeLists.txt").is_file() {
-        makefile(&project).map(|name| if name == "gcc/Makefile" { "gcc" } else { "." })
-    } else {
-        None
-    };
-    let staging = make_directory.map(|_| tempfile::tempdir()).transpose()?;
-    let target = if let Some(staging) = &staging {
-        let target = staging.path().join(name);
-        let staged_project: PathBuf = Path::new(project_path)
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(part) => Some(part),
-                _ => None,
-            })
-            .collect();
-        fs::create_dir_all(target.join(staged_project))
-            .context("Could not stage the Makefile workflow")?;
-        target
-    } else {
-        dir.clone()
-    };
-    let mut command = Command::new("bash");
-    command
-        .args(["--noprofile", "--norc"])
-        .arg(hub_root.join("tools/onboard.sh"))
-        .arg("--dir")
-        .arg(&target)
-        .args([
-            "--kind",
-            kind,
-            "--project-path",
-            project_path,
-            "--no-secrets",
-            "--secrets-from",
-        ])
-        .arg(hub_root)
-        .env_remove("BASH_ENV")
-        .env_remove("ENV")
-        .env_remove("SHELLOPTS")
-        .env("LC_ALL", "C");
-    if let Some(tasks) = &request.tasks {
-        if !safe_yaml_scalar(tasks) {
-            bail!("Gradle tasks contain unsupported characters");
-        }
-        command.args(["--tasks", tasks]);
-    }
-    if kind == "mc" {
-        let loader = toolchain
-            .loader
-            .as_deref()
-            .unwrap_or("unknown")
-            .to_ascii_lowercase();
-        let scope = format!(
-            "mc{}-{loader}{}",
-            toolchain.mc_version.as_deref().unwrap_or("x"),
-            toolchain.loader_version.as_deref().unwrap_or_default()
-        );
-        if !safe_yaml_scalar(&scope) {
-            bail!("Gradle version metadata cannot be represented safely in workflow YAML");
-        }
-        command.args([
-            "--java",
-            toolchain.java_version.as_deref().unwrap_or("21"),
-            "--scope",
-            &scope,
-        ]);
-    }
-    if request.with_headless {
-        let prefix = request
-            .headless_prefix
-            .as_deref()
-            .or(toolchain.mod_id.as_deref())
-            .unwrap_or_default();
-        if !prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        {
-            bail!("Invalid headless property prefix");
-        }
-        command.arg("--with-headless");
-        if !prefix.is_empty() {
-            command.arg(prefix);
-        }
-    }
-    if request.dry_run && staging.is_none() {
-        command.arg("--dry-run");
-    }
-    let env_path = hub_root.join(".env.local");
-    let (values, invalid_env) = if !request.no_secrets && env_path.is_file() {
-        match load_env_file(&env_path) {
-            Ok(values) => (values, false),
-            Err(_) => (EnvValues::new(), true),
-        }
+
+    let (values, invalid_env) = if !request.no_secrets {
+        load_credentials(hub_root)
     } else {
         (EnvValues::new(), false)
     };
-    let output = capture(
-        command,
-        "hub onboarding script",
-        Duration::from_secs(60),
-        OUTPUT_LIMIT,
-        None,
-    )
-    .await?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut text: String = stdout
-        .lines()
-        .take_while(|line| !line.contains("review 后提交"))
-        .filter(|line| !line.contains("未写入任何 secret") && !line.contains("预热包指纹"))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    if !stderr.trim().is_empty() {
-        text.push_str(&stderr);
-    }
-    let mut success = output.status.success() && !output.truncated && stderr.trim().is_empty();
-    if success {
-        if let Some(directory) = make_directory {
-            let workflow = &planned_files[0];
-            let generated = generate_make_settings(
-                &fs::read_to_string(target.join(workflow))
-                    .context("Hub did not generate a Makefile workflow template")?,
-                directory,
-                &toolchain.detected_apt_deps,
-                toolchain.is_embedded,
-            );
-            text = if request.dry_run {
-                format!("[dry-run] Would write {workflow}\n{generated}")
-            } else {
-                write_atomic(&dir.join(workflow), generated.as_bytes())
-                    .context("Could not write the Makefile workflow")?;
-                format!("Generated {workflow}\n")
-            };
+
+    let mut text = String::new();
+    let mut success = true;
+    let mut secrets_slug = None;
+
+    if request.dry_run {
+        for (rel, content) in &rendered {
+            text.push_str(&format!("[dry-run] Would write {rel}\n{content}"));
         }
-    }
-    if invalid_env {
-        text.push_str("\nIgnored unreadable or invalid local credentials; workflows can use their existing fallback.\n");
-    }
-    if success && request.dry_run {
-        if make_directory.is_none()
-            && !toolchain.detected_apt_deps.is_empty()
-            && matches!(kind, "cpp" | "rust")
-        {
-            text = inject_apt_packages(&text, &toolchain.detected_apt_deps);
+        if invalid_env {
+            text.push_str("\nIgnored unreadable or invalid local credentials; workflows can use their existing fallback.\n");
         }
         if request.commit {
             text.push_str("\nWould commit only generated workflows and push.\n");
@@ -493,54 +688,35 @@ pub(crate) async fn onboard_with_client(
         if !request.no_secrets && !values.is_empty() {
             text.push_str("\nWould configure repository secrets if a GitHub origin is present.\n");
         }
-    } else if success {
-        let workflows = detect_workflows(&dir);
-        success = planned_files.iter().all(|path| {
-            workflows.iter().any(|workflow| {
-                Path::new(path)
-                    .file_name()
-                    .is_some_and(|name| name == workflow.file_name.as_str())
-                    && workflow.uses_hub_v1
-            })
-        });
-        if !success {
-            text.push_str("\nOne or more expected workflows were not generated.\n");
+    } else {
+        for (rel, content) in &rendered {
+            write_atomic(&dir.join(rel), content.as_bytes())
+                .with_context(|| format!("Could not write {rel}"))?;
+            text.push_str(&format!("Generated {rel}\n"));
         }
-        if success
-            && make_directory.is_none()
-            && !toolchain.detected_apt_deps.is_empty()
-            && matches!(kind, "cpp" | "rust")
-        {
-            let rel = if kind == "cpp" {
-                ".github/workflows/hub-cpp.yml"
-            } else {
-                ".github/workflows/hub-rust.yml"
-            };
-            let path = dir.join(rel);
-            let original = fs::read_to_string(&path)?;
-            let updated = inject_apt_packages(&original, &toolchain.detected_apt_deps);
-            if updated != original {
-                write_atomic(&path, updated.as_bytes())?;
-            }
+        if invalid_env {
+            text.push_str("\nIgnored unreadable or invalid local credentials; workflows can use their existing fallback.\n");
         }
-        if success && !request.no_secrets && !invalid_env {
+        if !request.no_secrets && !invalid_env {
             if values.is_empty() {
                 text.push_str("\nNo local credentials; kept workflow cache fallback.\n");
-            } else {
-                configure_secrets(&dir, kind, &values, &mut text).await;
+            } else if configure_secrets(git.remote_slug.as_deref(), kind, &values, &mut text).await
+            {
+                secrets_slug = git.remote_slug.clone();
             }
         }
-        if success && request.commit {
+        if request.commit {
             if let Err(error) = commit_generated(&dir, &planned_files).await {
                 success = false;
                 text.push_str(&format!("\n{error:#}\n"));
             } else {
                 text.push_str("\nCommitted workflows and pushed.\n");
             }
-        } else if success {
+        } else {
             text.push_str("\nReview the generated workflows before committing.\n");
         }
     }
+
     let mut warmpack_in_r2 = None;
     if success && kind == "mc" {
         if let Some(fingerprint) = toolchain.warmpack_fingerprint {
@@ -554,15 +730,19 @@ pub(crate) async fn onboard_with_client(
             }
         }
     }
-    Ok(OnboardResult {
-        dry_run: request.dry_run,
-        success,
-        detected_kind: kind.into(),
-        planned_files,
-        output: sanitize_env(ANSI.replace_all(text.trim(), "").as_ref(), &values),
-        multi_job_advice,
-        warmpack_in_r2,
-    })
+
+    Ok((
+        OnboardResult {
+            dry_run: request.dry_run,
+            success,
+            detected_kind: kind.into(),
+            planned_files,
+            output: sanitize_env(text.trim(), &values),
+            multi_job_advice,
+            warmpack_in_r2,
+        },
+        secrets_slug,
+    ))
 }
 
 pub(crate) fn validate_request(request: &OnboardRequest) -> bool {
@@ -586,7 +766,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn make_projects_keep_custom_jobs_and_use_the_hub_make_path() -> Result<()> {
+    async fn make_projects_keep_custom_jobs_and_use_standalone_renderer() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("sample-project");
         fs::create_dir_all(path.join("gcc"))?;
@@ -597,52 +777,14 @@ mod tests {
             &custom,
             "jobs:\n  build:\n    runs-on: ubuntu-latest\n  sim:\n    needs: build\n",
         )?;
-        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let hub = if is_hub_root(&checkout) {
-            checkout.canonicalize()?
-        } else {
-            let mock = temp.path().join("mock-hub");
-            fs::create_dir_all(mock.join("tools"))?;
-            fs::create_dir_all(mock.join(".github/workflows"))?;
-            fs::write(mock.join(".github/workflows/reusable-build.yml"), "")?;
-            fs::write(
-                mock.join("tools/onboard.sh"),
-                r#"set -eu
-dir=''
-dry=0
-while (( $# )); do
-    case "$1" in
-        --dir) dir="$2"; shift 2 ;;
-        --kind|--project-path) shift 2 ;;
-        --secrets-from) [[ -d "$2" ]]; shift 2 ;;
-        --no-secrets) shift ;;
-        --dry-run) dry=1; shift ;;
-        *) exit 2 ;;
-    esac
-done
-if (( ! dry )); then
-    mkdir -p "$dir/.github/workflows"
-    cat > "$dir/.github/workflows/hub-cpp.yml" <<'YAML'
-jobs:
-  cpp:
-    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-cpp.yml@v1
-    with:
-      apt-packages: ''
-      cmake-args: ''
-      run-ctest: true
-YAML
-fi
-"#,
-            )?;
-            mock
-        };
         let request = OnboardRequest {
             dir: path.clone(),
             no_secrets: true,
             dry_run: true,
             ..OnboardRequest::default()
         };
-        let preview = onboard(&hub, request.clone()).await?;
+        let (preview, _) =
+            onboard_standalone(None, DEFAULT_HUB_REPO, request.clone(), None).await?;
         assert!(preview.success, "{}", preview.output);
         assert!(preview.multi_job_advice.is_some());
         assert!(preview
@@ -654,26 +796,23 @@ fi
             .output
             .contains("apt-packages: 'gcc-arm-none-eabi libnewlib-arm-none-eabi make'"));
         assert!(!preview.output.contains("run-ctest: true"));
-        assert!(!preview.output.contains("apt-packages: ''"));
+        assert!(!preview.output.contains("hub-repository:"));
         let workflow = path.join(".github/workflows/hub-cpp.yml");
         assert!(!workflow.exists());
-        let applied = onboard(
-            &hub,
+        let (applied, _) = onboard_standalone(
+            None,
+            DEFAULT_HUB_REPO,
             OnboardRequest {
                 dry_run: false,
                 ..request
             },
+            None,
         )
         .await?;
         assert!(applied.success, "{}", applied.output);
-        let workflow = fs::read_to_string(workflow)?;
-        assert_eq!(
-            preview.output.split_once('\n').unwrap().1,
-            workflow.trim_end()
-        );
-        assert!(workflow.contains("custom-commands: 'make -C gcc -j$(nproc)'"));
-        assert!(workflow.contains("run-ctest: false"));
-        assert!(workflow.contains("gcc-arm-none-eabi libnewlib-arm-none-eabi"));
+        let written = fs::read_to_string(workflow)?;
+        assert_eq!(preview.output.split_once('\n').unwrap().1, written.trim_end());
+        assert!(written.contains("custom-commands: 'make -C gcc -j$(nproc)'"));
         assert!(fs::read_to_string(custom)?.contains("needs: build"));
         Ok(())
     }
@@ -724,103 +863,111 @@ fi
     }
 
     #[tokio::test]
-    async fn cmake_onboard_fills_detected_apt_deps_in_dry_run_and_apply() -> Result<()> {
+    async fn standalone_renderers_cover_cmake_cubemx_rust_mc_and_custom_hub_fork() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let path = temp.path().join("vision-nav");
-        fs::create_dir_all(&path)?;
+
+        // CMake with Eigen/OpenCV + custom hub fork
+        let vision = temp.path().join("vision-nav");
+        fs::create_dir_all(&vision)?;
         fs::write(
-            path.join("CMakeLists.txt"),
-            "cmake_minimum_required(VERSION 3.16)\nproject(vision_nav)\nfind_package(Eigen3 REQUIRED)\nfind_package(OpenCV REQUIRED)\n",
+            vision.join("CMakeLists.txt"),
+            "project(vision_nav)\nfind_package(Eigen3 REQUIRED)\nfind_package(OpenCV REQUIRED)\n",
         )?;
-        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let hub = if is_hub_root(&checkout) {
-            checkout.canonicalize()?
-        } else {
-            let mock = temp.path().join("mock-hub");
-            fs::create_dir_all(mock.join("tools"))?;
-            fs::create_dir_all(mock.join(".github/workflows"))?;
-            fs::write(mock.join(".github/workflows/reusable-build.yml"), "")?;
-            fs::write(
-                mock.join("tools/onboard.sh"),
-                r#"set -eu
-dir=''
-dry=0
-while (( $# )); do
-    case "$1" in
-        --dir) dir="$2"; shift 2 ;;
-        --kind|--project-path) shift 2 ;;
-        --secrets-from) [[ -d "$2" ]]; shift 2 ;;
-        --no-secrets) shift ;;
-        --dry-run) dry=1; shift ;;
-        *) exit 2 ;;
-    esac
-done
-read -r -d '' YAML <<'EOF' || true
-jobs:
-  cpp:
-    uses: dkjsiogu/dev-build-hub/.github/workflows/reusable-cpp.yml@v1
-    with:
-      project-path: '.'
-      apt-packages: ''
-      cmake-args: ''
-      run-ctest: true
-EOF
-if (( dry )); then
-    printf '  [dry-run] Would write %s/.github/workflows/hub-cpp.yml\n' "$dir"
-    printf '%s\n' "$YAML" | sed 's/^/    /'
-else
-    mkdir -p "$dir/.github/workflows"
-    printf '%s\n' "$YAML" > "$dir/.github/workflows/hub-cpp.yml"
-fi
-"#,
-            )?;
-            mock
-        };
-
-        let request = OnboardRequest {
-            dir: path.clone(),
-            no_secrets: true,
-            dry_run: true,
-            ..OnboardRequest::default()
-        };
-        let preview = onboard(&hub, request.clone()).await?;
-        assert!(preview.success, "{}", preview.output);
-        assert!(
-            preview
-                .output
-                .contains("apt-packages: 'libopencv-dev libeigen3-dev'"),
-            "unexpected preview:\n{}",
-            preview.output
-        );
-        assert!(!preview.output.contains("apt-packages: ''"));
-        assert!(!path.join(".github/workflows/hub-cpp.yml").exists());
-
-        let applied = onboard(
-            &hub,
+        let (preview, _) = onboard_standalone(
+            None,
+            "my-org/custom-hub",
             OnboardRequest {
-                dry_run: false,
-                ..request
+                dir: vision.clone(),
+                no_secrets: true,
+                dry_run: true,
+                ..OnboardRequest::default()
             },
+            None,
         )
         .await?;
-        assert!(applied.success, "{}", applied.output);
-        let written = fs::read_to_string(path.join(".github/workflows/hub-cpp.yml"))?;
-        assert!(written.contains("apt-packages: 'libopencv-dev libeigen3-dev'"));
-        assert!(!written.contains("apt-packages: ''"));
+        assert!(preview.success);
+        assert!(preview
+            .output
+            .contains("uses: my-org/custom-hub/.github/workflows/reusable-cpp.yml@v1"));
+        assert!(preview
+            .output
+            .contains("hub-repository: 'my-org/custom-hub'"));
+        assert!(preview
+            .output
+            .contains("apt-packages: 'libopencv-dev libeigen3-dev'"));
+        assert!(preview.output.contains("run-ctest: true"));
 
-        // Verify merge deduplicates existing packages cleanly
-        let merged = inject_apt_packages(
-            "      apt-packages: 'gcc-arm-none-eabi libeigen3-dev'\n",
-            &[
-                "gcc-arm-none-eabi".to_owned(),
-                "libeigen3-dev".to_owned(),
-                "libopencv-dev".to_owned(),
-            ],
-        );
-        assert_eq!(
-            merged,
-            "      apt-packages: 'gcc-arm-none-eabi libeigen3-dev libopencv-dev'\n"
-        );
+        // CubeMX CMake with toolchain file
+        let cubemx = temp.path().join("stm32-app");
+        fs::create_dir_all(cubemx.join("cmake"))?;
+        fs::write(cubemx.join("CMakeLists.txt"), "project(firmware)\n")?;
+        fs::write(cubemx.join("cmake/gcc-arm-none-eabi.cmake"), "")?;
+        let (res, _) = onboard_standalone(
+            None,
+            DEFAULT_HUB_REPO,
+            OnboardRequest {
+                dir: cubemx,
+                no_secrets: true,
+                dry_run: true,
+                ..OnboardRequest::default()
+            },
+            None,
+        )
+        .await?;
+        assert!(res
+            .output
+            .contains("cmake-args: '-DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake'"));
+        assert!(res.output.contains("use-lld: false"));
+        assert!(res.output.contains("run-ctest: false"));
+
+        // Rust with GUI + sys crates
+        let rust_app = temp.path().join("rust-gui");
+        fs::create_dir_all(&rust_app)?;
+        fs::write(
+            rust_app.join("Cargo.toml"),
+            "[package]\nname='gui'\n[dependencies]\neframe='0.31'\nopenssl='0.10'\n",
+        )?;
+        let (res, _) = onboard_standalone(
+            None,
+            DEFAULT_HUB_REPO,
+            OnboardRequest {
+                dir: rust_app,
+                no_secrets: true,
+                dry_run: true,
+                ..OnboardRequest::default()
+            },
+            None,
+        )
+        .await?;
+        assert!(res.output.contains("libxkbcommon-dev"));
+        assert!(res.output.contains("libssl-dev"));
+        assert!(res.output.contains("branches: [main]"));
+
+        // MC Mod with headless
+        let mc = temp.path().join("demo-mod");
+        fs::create_dir_all(mc.join("gradle/wrapper"))?;
+        fs::write(mc.join("gradlew"), "")?;
+        fs::write(mc.join("build.gradle.kts"), "kotlin { jvmToolchain(21) }\n")?;
+        fs::write(
+            mc.join("gradle.properties"),
+            "minecraft_version=1.21.1\nmodId=demomod\n",
+        )?;
+        let (res, _) = onboard_standalone(
+            None,
+            DEFAULT_HUB_REPO,
+            OnboardRequest {
+                dir: mc,
+                with_headless: true,
+                no_secrets: true,
+                dry_run: true,
+                ..OnboardRequest::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(res.planned_files.len(), 3);
+        assert!(res.output.contains("scenario-prop-prefix: 'demomod'"));
+        assert!(res.output.contains("Warm-pack fingerprint:"));
         Ok(())
     }
 }

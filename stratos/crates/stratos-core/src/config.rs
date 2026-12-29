@@ -25,14 +25,81 @@ pub fn cache_dir() -> Result<PathBuf> {
     Ok(project_dirs()?.cache_dir().to_path_buf())
 }
 
-/// Inspect a path without accepting symlinks in any component.
+pub fn default_env_path() -> Option<PathBuf> {
+    Some(project_dirs().ok()?.config_dir().join(".env.local"))
+}
+
+/// Inspect `target` below a trusted `anchor_dir` without accepting symlinks inside the anchor.
+/// System ancestors above `anchor_dir` (e.g. `/home -> /var/home` or `~/.cache`) are permitted.
+pub(crate) fn symlink_free_under(anchor_dir: &Path, target: &Path) -> io::Result<fs::Metadata> {
+    let anchor_abs = std::path::absolute(anchor_dir)?;
+    let anchor_real = anchor_dir.canonicalize()?;
+    let target_abs = std::path::absolute(target)?;
+    let rel = target_abs
+        .strip_prefix(&anchor_abs)
+        .or_else(|_| target_abs.strip_prefix(&anchor_real))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Path is outside anchor"))?;
+    let mut current = anchor_real;
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                reject_symlink(&current)?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Path escapes anchor",
+                ));
+            }
+        }
+    }
+    reject_symlink(&current)
+}
+
+/// Inspect a path without accepting symlinks in user-controlled components.
+/// Matches trusted system/XDG anchors so symlinked OS ancestors like `/home -> /var/home`
+/// or `~/.cache` do not cause false failures.
 pub(crate) fn symlink_free_metadata(path: &Path) -> io::Result<fs::Metadata> {
-    let path = std::path::absolute(path)?;
-    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    let abs = std::path::absolute(path)?;
+    let mut anchors: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Ok(dirs) = project_dirs() {
+        anchors.push(dirs.cache_dir().to_path_buf());
+        anchors.push(dirs.config_dir().to_path_buf());
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        anchors.push(PathBuf::from(home));
+    }
+    anchors.push(env::temp_dir());
+    // Longest prefix wins so `~/.cache/stratos/...` anchors at cache_dir rather than HOME.
+    anchors.sort_by_key(|anchor| std::cmp::Reverse(anchor.as_os_str().len()));
+    for anchor in anchors {
+        if !anchor.exists() {
+            continue;
+        }
+        let anchor_abs = match std::path::absolute(&anchor) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let matches_raw = abs.starts_with(&anchor_abs);
+        let matches_real = if !matches_raw {
+            anchor
+                .canonicalize()
+                .ok()
+                .is_some_and(|real| abs.starts_with(&real))
+        } else {
+            false
+        };
+        if matches_raw || matches_real {
+            return symlink_free_under(&anchor, &abs);
+        }
+    }
+    let ancestors: Vec<_> = abs.ancestors().skip(1).collect();
     for component in ancestors.into_iter().rev() {
         reject_symlink(component)?;
     }
-    reject_symlink(&path)
+    reject_symlink(&abs)
 }
 
 fn reject_symlink(path: &Path) -> io::Result<fs::Metadata> {
@@ -132,7 +199,27 @@ pub(crate) fn write_json_atomic(path: &Path, data: &impl Serialize) -> Result<()
     Ok(())
 }
 
+pub(crate) fn write_json_compact_atomic(path: &Path, data: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(data)?;
+    write_atomic(path, &bytes)?;
+    Ok(())
+}
+
+pub(crate) fn write_json_atomic_fast(path: &Path, data: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(data)?;
+    write_atomic_fast(path, &bytes)?;
+    Ok(())
+}
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, true)
+}
+
+pub(crate) fn write_atomic_fast(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, false)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
@@ -157,7 +244,9 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     };
     let result = (|| {
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         drop(file);
         fs::rename(&temp_path, path)
     })();
@@ -366,6 +455,31 @@ mod tests {
         assert_eq!(config.r2_cache_ttl_secs, 300);
         assert_eq!(config.theme.as_deref(), Some("dark"));
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_free_under_allows_symlinked_anchor_but_rejects_inner_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let real_anchor = temp.path().join("real-cache");
+        let linked_anchor = temp.path().join("linked-cache");
+        fs::create_dir(&real_anchor)?;
+        symlink(&real_anchor, &linked_anchor)?;
+        let inner = real_anchor.join("data.json");
+        fs::write(&inner, "{}")?;
+        // Symlinked ancestor anchor itself is allowed.
+        assert!(symlink_free_under(&linked_anchor, &linked_anchor.join("data.json")).is_ok());
+        // Symlink inside the anchor is rejected.
+        let inner_link = real_anchor.join("link.json");
+        symlink(&inner, &inner_link)?;
+        assert!(symlink_free_under(&linked_anchor, &linked_anchor.join("link.json")).is_err());
+        let inner_dir_link = real_anchor.join("sub-link");
+        symlink(&real_anchor, &inner_dir_link)?;
+        assert!(symlink_free_under(&linked_anchor, &inner_dir_link.join("data.json")).is_err());
+        // Traversal outside the anchor is rejected.
+        assert!(symlink_free_under(&linked_anchor, &linked_anchor.join("../real-cache/data.json")).is_err());
         Ok(())
     }
 }

@@ -661,36 +661,114 @@ pub fn fmt_age(dt: Option<chrono::DateTime<chrono::Utc>>) -> String {
     }
 }
 
-pub fn pick_directory_native(title: &str) -> Option<PathBuf> {
-    if let Ok(out) = std::process::Command::new("kdialog")
-        .args(["--getexistingdirectory", ".", "--title", title])
-        .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickOutcome {
+    Picked(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+fn dialog_candidates_for_desktop(xdg_desktop: &str) -> [&'static str; 4] {
+    let lower = xdg_desktop.to_ascii_lowercase();
+    if lower.contains("kde") || lower.contains("plasma") {
+        ["kdialog", "zenity", "yad", "qarma"]
+    } else {
+        ["zenity", "kdialog", "yad", "qarma"]
+    }
+}
+
+pub fn pick_directory_native(title: &str) -> PickOutcome {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    for tool in dialog_candidates_for_desktop(&desktop) {
+        let mut cmd = std::process::Command::new(tool);
+        match tool {
+            "kdialog" => {
+                cmd.args(["--getexistingdirectory", ".", "--title", title]);
             }
-            return None;
+            "yad" => {
+                cmd.args(["--file", "--directory", "--title", title]);
+            }
+            _ => {
+                cmd.args(["--file-selection", "--directory", "--title", title]);
+            }
         }
-        if out.status.code() == Some(1) {
-            return None;
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    return if s.is_empty() {
+                        PickOutcome::Cancelled
+                    } else {
+                        PickOutcome::Picked(PathBuf::from(s))
+                    };
+                }
+                let code = out.status.code();
+                let stderr_empty = String::from_utf8_lossy(&out.stderr).trim().is_empty();
+                if stderr_empty && (code == Some(1) || (tool == "yad" && code == Some(252))) {
+                    return PickOutcome::Cancelled;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
         }
     }
-    if let Ok(out) = std::process::Command::new("zenity")
-        .args(["--file-selection", "--directory", "--title", title])
-        .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
-            }
-        }
-    }
-    None
+    PickOutcome::Unavailable
 }
 
 pub fn open_external(target: &str) {
-    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let candidates: &[&[&str]] = &[&["xdg-open"], &["gio", "open"], &["kde-open"]];
+        for argv in candidates {
+            let mut cmd = Command::new(argv[0]);
+            cmd.args(&argv[1..])
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if cmd.spawn().is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_order_matches_desktop_environment() {
+        assert_eq!(
+            dialog_candidates_for_desktop("KDE"),
+            ["kdialog", "zenity", "yad", "qarma"]
+        );
+        assert_eq!(
+            dialog_candidates_for_desktop("ubuntu:GNOME"),
+            ["zenity", "kdialog", "yad", "qarma"]
+        );
+        assert_eq!(
+            dialog_candidates_for_desktop("COSMIC"),
+            ["zenity", "kdialog", "yad", "qarma"]
+        );
+        assert_eq!(
+            dialog_candidates_for_desktop("XFCE"),
+            ["zenity", "kdialog", "yad", "qarma"]
+        );
+        assert_eq!(
+            dialog_candidates_for_desktop(""),
+            ["zenity", "kdialog", "yad", "qarma"]
+        );
+    }
 }

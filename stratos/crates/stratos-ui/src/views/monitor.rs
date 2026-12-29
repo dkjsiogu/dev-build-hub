@@ -332,11 +332,49 @@ fn show_project_status_table(
         return;
     }
 
+    // 按「运行中优先 → 已置顶 → 最近云端/拉取活跃时间倒序 → 名称」排序
+    let pinned_paths: std::collections::HashSet<&std::path::Path> = state
+        .config
+        .projects
+        .iter()
+        .filter(|e| e.pinned)
+        .map(|e| e.path.as_path())
+        .collect();
+    let mut order: Vec<usize> = (0..state.projects.len()).collect();
+    order.sort_by(|&a, &b| {
+        let pa = &state.projects[a];
+        let pb = &state.projects[b];
+        let running = |pr: &ProjectSnapshot| {
+            state.agent_active_ops.iter().any(|op| op.project_path == pr.path)
+                || state.live_ops.iter().any(|op| op.active && op.project_path == pr.path)
+                || pr
+                    .recent_runs
+                    .first()
+                    .is_some_and(|r| matches!(r.status, RunStatus::InProgress | RunStatus::Queued))
+        };
+        let last_ts = |pr: &ProjectSnapshot| {
+            let run_ts = pr.recent_runs.first().and_then(|r| r.created_at);
+            let bundle_ts = state.latest_bundle_for_project(&pr.path).map(|b| b.pulled_at);
+            let ev_ts = state
+                .agent_events
+                .iter()
+                .find(|ev| ev.project_path.as_ref() == Some(&pr.path))
+                .map(|ev| ev.timestamp);
+            [run_ts, bundle_ts, ev_ts].into_iter().flatten().max()
+        };
+        running(pb)
+            .cmp(&running(pa))
+            .then_with(|| pinned_paths.contains(pb.path.as_path()).cmp(&pinned_paths.contains(pa.path.as_path())))
+            .then_with(|| last_ts(pb).cmp(&last_ts(pa)))
+            .then_with(|| pa.name.to_lowercase().cmp(&pb.name.to_lowercase()))
+    });
+
     ScrollArea::vertical()
         .id_salt("fog_overview_table")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (idx, proj) in state.projects.iter().enumerate() {
+            for (pos, &idx) in order.iter().enumerate() {
+                let proj = &state.projects[idx];
                 let active_agent = state
                     .agent_active_ops
                     .iter()
@@ -384,7 +422,7 @@ fn show_project_status_table(
                     *jump = Some((proj.path.clone(), run_id, proj.git.remote_slug.clone(), false));
                 }
 
-                if idx + 1 < state.projects.len() {
+                if pos + 1 < order.len() {
                     hairline_h(ui, p);
                 }
             }
@@ -446,8 +484,8 @@ fn paint_hdr(ui: &mut Ui, rect: egui::Rect, text: &str, align: Align, p: Palette
 
 fn two_line_rects(cell: egui::Rect) -> (egui::Rect, egui::Rect) {
     let cy = cell.center().y;
-    let top = egui::Rect::from_min_max(pos2(cell.left(), cy - 19.0), pos2(cell.right(), cy - 1.0));
-    let bot = egui::Rect::from_min_max(pos2(cell.left(), cy + 2.0), pos2(cell.right(), cy + 20.0));
+    let top = egui::Rect::from_min_max(pos2(cell.left(), cy - 17.5), pos2(cell.right(), cy - 0.5));
+    let bot = egui::Rect::from_min_max(pos2(cell.left(), cy + 1.5), pos2(cell.right(), cy + 18.5));
     (top, bot)
 }
 
@@ -503,7 +541,7 @@ fn show_table_row(
     };
 
     let row_w = ui.available_width().max(560.0);
-    let row_h = 64.0;
+    let row_h = 56.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
     paint_row_bg(ui, p, rect, false, &resp);
 
@@ -530,6 +568,10 @@ fn show_table_row(
                 egui::Label::new(RichText::new(&proj.name).size(14.5).color(p.ink))
                     .truncate(),
             );
+            if state.is_project_pinned(&proj.path) {
+                ui.add_space(4.0);
+                ui.label(RichText::new("置顶").size(10.5).color(p.dim));
+            }
         },
     );
     let mut sub = Vec::new();
@@ -898,15 +940,20 @@ fn show_inline_storage_strip(
     let Some(r2) = &state.r2_report else {
         ui.horizontal(|ui| {
             ui.label(RichText::new("R2 存储").size(13.5).color(p.ink));
-            ui.label(
-                RichText::new(if state.r2_loading {
-                    "正在读取存储配额…"
-                } else {
-                    "未读取"
-                })
-                .size(12.5)
-                .color(p.dim),
-            );
+            ui.add_space(6.0);
+            let (msg, col) = if state.r2_loading {
+                ("正在读取存储配额…".to_owned(), p.dim)
+            } else if let Some(err) = &state.r2_error {
+                (format!("暂无法连接 R2（将自动重试）：{err}"), p.warn)
+            } else {
+                ("未读取".to_owned(), p.dim)
+            };
+            ui.add(egui::Label::new(RichText::new(msg).size(12.5).color(col)).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if text_button(ui, p, "重试读取", !state.r2_loading).clicked() {
+                    actions.push(UiAction::RefreshR2 { force: true });
+                }
+            });
         });
         return;
     };
@@ -938,6 +985,9 @@ fn show_inline_storage_strip(
                 .size(12.0)
                 .color(p.dim),
         );
+        if let Some(warn) = &r2.warning {
+            ui.label(RichText::new(format!("· {warn}")).size(11.5).color(p.warn));
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if text_button(ui, p, "预热包详情", true).clicked() {

@@ -63,6 +63,8 @@ pub struct ToolchainInfo {
     pub has_gui_deps: bool,
     pub detected_apt_deps: Vec<String>,
     pub mod_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toolchain_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -448,6 +450,8 @@ pub struct OnboardRequest {
     pub dry_run: bool,
     pub tasks: Option<String>,
     pub project_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -474,6 +478,8 @@ pub struct DispatchRequest {
     pub inputs: Vec<(String, String)>,
     pub watch: bool,
     pub pull_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub pull_to_vault: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -502,6 +508,17 @@ pub struct HeadlessRequest {
     pub push_first: bool,
     pub watch: bool,
     pub pull_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub pull_to_vault: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScenarioCheck {
+    pub name: String,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -513,9 +530,21 @@ pub struct ScenarioVerdict {
     pub completion: Option<bool>,
     pub checks_total: usize,
     pub checks_passed: usize,
+    #[serde(default)]
+    pub checks: Vec<ScenarioCheck>,
     pub failed_checks: Vec<String>,
     pub screenshots: Vec<PathBuf>,
     pub json_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeadlessSummary {
+    pub overall_pass: bool,
+    pub scenarios_total: usize,
+    pub scenarios_passed: usize,
+    pub checks_total: usize,
+    pub checks_passed: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -526,6 +555,18 @@ pub struct HeadlessReport {
     pub all_screenshots: Vec<PathBuf>,
     pub summary_json_path: Option<PathBuf>,
     pub raw_dir: PathBuf,
+}
+
+impl HeadlessReport {
+    pub fn summary(&self) -> HeadlessSummary {
+        HeadlessSummary {
+            overall_pass: self.overall_pass,
+            scenarios_total: self.scenarios.len(),
+            scenarios_passed: self.scenarios.iter().filter(|s| s.passed).count(),
+            checks_total: self.scenarios.iter().map(|s| s.checks_total).sum(),
+            checks_passed: self.scenarios.iter().map(|s| s.checks_passed).sum(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -615,6 +656,8 @@ pub struct ArtifactBundle {
     pub binary_count: usize,
     pub files: Vec<ArtifactFileEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub headless_summary: Option<HeadlessSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub headless_report: Option<HeadlessReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_metric: Option<CacheMetric>,
@@ -687,6 +730,8 @@ impl Default for PoolEntry {
 #[serde(default)]
 pub struct StratosConfig {
     pub hub_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_repo: Option<String>,
     pub scan_roots: Vec<PathBuf>,
     pub projects: Vec<PoolEntry>,
     pub ignored_projects: Vec<PathBuf>,
@@ -698,6 +743,7 @@ impl Default for StratosConfig {
     fn default() -> Self {
         Self {
             hub_root: None,
+            hub_repo: None,
             scan_roots: Vec::new(),
             projects: Vec::new(),
             ignored_projects: Vec::new(),

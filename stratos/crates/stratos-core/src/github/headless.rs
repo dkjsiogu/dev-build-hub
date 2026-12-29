@@ -1,6 +1,6 @@
 use crate::{
     config,
-    model::{HeadlessReport, ScenarioVerdict},
+    model::{HeadlessReport, ScenarioCheck, ScenarioVerdict},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -118,18 +118,28 @@ fn validation_verdict(name: String, value: Validation, path: &Path) -> ScenarioV
         failed.push("No checks and no checksWaiver".into());
     }
     let mut passed = 0;
+    let mut check_items = Vec::with_capacity(value.checks.len());
     for check in &value.checks {
-        if check.passed {
-            passed += 1;
-        } else if check.detail.is_null() {
-            failed.push(check.name.clone());
+        let detail = if check.detail.is_null() {
+            String::new()
         } else {
-            let detail = check
+            check
                 .detail
                 .as_str()
-                .map_or_else(|| check.detail.to_string(), str::to_owned);
+                .map_or_else(|| check.detail.to_string(), str::to_owned)
+        };
+        if check.passed {
+            passed += 1;
+        } else if detail.is_empty() {
+            failed.push(check.name.clone());
+        } else {
             failed.push(format!("{}: {detail}", check.name));
         }
+        check_items.push(ScenarioCheck {
+            name: check.name.clone(),
+            passed: check.passed,
+            detail,
+        });
     }
     ScenarioVerdict {
         name,
@@ -138,6 +148,7 @@ fn validation_verdict(name: String, value: Validation, path: &Path) -> ScenarioV
         completion: value.completion,
         checks_total: value.checks.len(),
         checks_passed: passed,
+        checks: check_items,
         failed_checks: failed,
         json_path: Some(path.into()),
         ..ScenarioVerdict::default()
@@ -280,6 +291,9 @@ pub(super) fn inspect_files(root: &Path, files: &[PathBuf]) -> Option<HeadlessRe
         {
             best.screenshots.push(screenshot.clone());
         }
+    }
+    if scenarios.len() == 1 && scenarios[0].screenshots.is_empty() && !all_screenshots.is_empty() {
+        scenarios[0].screenshots = all_screenshots.clone();
     }
     Some(HeadlessReport {
         overall_pass: summary_pass

@@ -57,6 +57,14 @@ pub fn show_inspector(ui: &mut Ui, state: &mut AppState, p: Palette, actions: &m
             if secondary_button(ui, p, Some(Icon::Folder), "打开目录", true).clicked() {
                 open_external(&proj.path.display().to_string());
             }
+            let pinned = state.is_project_pinned(&proj.path);
+            let pin_lbl = if pinned { "已置顶" } else { "置顶" };
+            if text_button(ui, p, pin_lbl, true)
+                .on_hover_text("在总览与项目列表中置顶显示")
+                .clicked()
+            {
+                actions.push(UiAction::TogglePinProject(proj.path.clone()));
+            }
         });
     });
 
@@ -211,6 +219,7 @@ fn show_overview_tab(
                                 inputs: Vec::new(),
                                 watch: true,
                                 pull_dir: None,
+                                pull_to_vault: false,
                             }));
                         }
                         if secondary_button(ui, p, Some(Icon::Rocket), "满血正式发布", can_dispatch)
@@ -227,6 +236,7 @@ fn show_overview_tab(
                                 inputs: Vec::new(),
                                 watch: true,
                                 pull_dir: None,
+                                pull_to_vault: false,
                             }));
                         }
                     }
@@ -244,6 +254,7 @@ fn show_overview_tab(
                                 inputs: Vec::new(),
                                 watch: true,
                                 pull_dir: None,
+                                pull_to_vault: false,
                             }));
                         }
                         if secondary_button(ui, p, Some(Icon::Flame), "刷新预热包", can_dispatch)
@@ -259,6 +270,7 @@ fn show_overview_tab(
                                 inputs: Vec::new(),
                                 watch: true,
                                 pull_dir: None,
+                                pull_to_vault: false,
                             }));
                         }
                     }
@@ -276,6 +288,7 @@ fn show_overview_tab(
                                 inputs: Vec::new(),
                                 watch: true,
                                 pull_dir: None,
+                                pull_to_vault: false,
                             }));
                         }
                     }
@@ -348,6 +361,7 @@ fn show_overview_tab(
                                 push_first: state.form.push_first,
                                 watch: true,
                                 pull_dir: None,
+                                pull_to_vault: false,
                             }));
                         }
                     });
@@ -383,6 +397,7 @@ fn show_overview_tab(
                                 dir: proj.path.clone(),
                                 run_id: proj.recent_runs.first().map(|r| r.id),
                                 artifact: None,
+                                force: false,
                             });
                         }
                     });
@@ -501,6 +516,7 @@ fn show_onboard_section(
         dry_run,
         tasks: None,
         project_path: None,
+        hub_repo: None,
     };
 
     ui.horizontal(|ui| {
@@ -618,7 +634,7 @@ fn show_runs_tab(
         return;
     }
 
-    let Some(detail) = &state.run_detail else {
+    let Some(detail) = state.run_detail.as_ref() else {
         ui.label(RichText::new("点击上方任意记录查看日志与缓存命中率").size(13.0).color(p.dim));
         return;
     };
@@ -651,6 +667,7 @@ fn show_runs_tab(
                     dir: proj.path.clone(),
                     run_id: Some(detail.summary.id),
                     artifact: None,
+                    force: false,
                 });
             }
         });
@@ -674,29 +691,12 @@ fn show_runs_tab(
 
     ui.add_space(8.0);
 
-    let q = state.log_filter.trim().to_lowercase();
-    let indices: Vec<usize> = detail
-        .log_lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| {
-            let low = line.to_lowercase();
-            if state.log_errors_only {
-                let keep = low.contains("error")
-                    || low.contains("fail")
-                    || low.contains("warn")
-                    || low.contains("from-cache")
-                    || low.contains("sccache")
-                    || low.contains("汇总")
-                    || low.contains("pass");
-                if !keep {
-                    return false;
-                }
-            }
-            q.is_empty() || low.contains(&q)
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let indices = state.log_filter_cache.get_or_compute(
+        detail.summary.id,
+        &detail.log_lines,
+        &state.log_filter,
+        state.log_errors_only,
+    );
 
     Frame::NONE
         .fill(p.rail)
@@ -712,8 +712,8 @@ fn show_runs_tab(
                 .max_height(avail_h)
                 .stick_to_bottom(true)
                 .show_rows(ui, row_h, indices.len(), |ui, range| {
-                    for idx in range {
-                        let line = &detail.log_lines[indices[idx]];
+                    for &line_idx in &indices[range] {
+                        let line = &detail.log_lines[line_idx];
                         let col = log_line_color(p, line);
                         ui.add(
                             egui::Label::new(
@@ -751,6 +751,7 @@ fn show_artifacts_tab(
                 dir: proj.path.clone(),
                 run_id,
                 artifact: None,
+                force: false,
             });
         }
 
@@ -777,6 +778,7 @@ fn show_artifacts_tab(
                             dir: proj.path.clone(),
                             run_id: Some(detail.summary.id),
                             artifact: Some(art.name.clone()),
+                            force: false,
                         });
                     }
                 }
@@ -788,13 +790,9 @@ fn show_artifacts_tab(
     hairline_h(ui, p);
     ui.add_space(12.0);
 
-    let bundles: Vec<_> = state
-        .bundles_for_project(&proj.path)
-        .into_iter()
-        .cloned()
-        .collect();
+    let bundle_indices = state.bundle_indices_for_project(&proj.path);
 
-    if bundles.is_empty() {
+    if bundle_indices.is_empty() {
         ui.label(
             RichText::new(
                 "尚未拉取此项目的本地产物。点击上方按钮拉取，或由 AI Agent 调用 stratos pull / headless --pull 后会自动同步显示。",
@@ -809,18 +807,23 @@ fn show_artifacts_tab(
     let current_id = state
         .selected_bundle_id
         .as_deref()
-        .filter(|sel| bundles.iter().any(|b| b.id == *sel))
+        .filter(|sel| {
+            bundle_indices
+                .iter()
+                .any(|&i| state.artifact_bundles[i].id == *sel)
+        })
         .map(str::to_owned)
-        .unwrap_or_else(|| bundles[0].id.clone());
+        .unwrap_or_else(|| state.artifact_bundles[bundle_indices[0]].id.clone());
     if state.selected_bundle_id.as_deref() != Some(current_id.as_str()) {
         state.select_artifact_bundle(current_id.clone());
     }
 
-    if bundles.len() > 1 {
+    if bundle_indices.len() > 1 {
         let mut switch_to: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            for b in &bundles {
+            for &idx in &bundle_indices {
+                let b = &state.artifact_bundles[idx];
                 let active = b.id == current_id;
                 let tag = if b.run_id > 0 {
                     format!(
@@ -842,12 +845,37 @@ fn show_artifacts_tab(
         }
     }
 
-    if let Some(active) = bundles
-        .iter()
-        .find(|b| Some(b.id.as_str()) == state.selected_bundle_id.as_deref())
-        .or_else(|| bundles.first())
-    {
-        crate::views::artifacts::show_bundle_reader(ui, state, active, p, actions);
+    let active_id = state
+        .selected_bundle_id
+        .clone()
+        .unwrap_or(current_id);
+    let detail_matches = state
+        .selected_bundle_detail
+        .as_ref()
+        .is_some_and(|d| d.id == active_id);
+    if detail_matches {
+        if let Some(bundle) = state.selected_bundle_detail.take() {
+            crate::views::artifacts::show_bundle_reader(ui, state, &bundle, p, actions);
+            state.selected_bundle_detail = Some(bundle);
+        }
+    } else if let Some((eid, err)) = state.bundle_detail_error.clone() {
+        if eid == active_id {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("无法读取产物明细：{err}"))
+                        .size(13.0)
+                        .color(p.warn),
+                );
+                if text_button(ui, p, "重试", true).clicked() {
+                    state.bundle_detail_error = None;
+                }
+            });
+        }
+    } else {
+        ui.horizontal(|ui| {
+            status_dot(ui, p.accent, state.bundle_detail_loading);
+            ui.label(RichText::new("正在读取产物明细…").size(13.0).color(p.sub));
+        });
     }
 }
 
@@ -864,6 +892,7 @@ pub fn show_lightbox(
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.lightbox = None;
+        state.images.clear();
         return;
     }
     if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
@@ -1003,7 +1032,12 @@ pub fn show_lightbox(
             });
         });
 
-    state.lightbox = if close { None } else { Some(lb) };
+    if close {
+        state.lightbox = None;
+        state.images.clear();
+    } else {
+        state.lightbox = Some(lb);
+    }
 }
 
 fn friendly_wf(raw: &str) -> &str {
